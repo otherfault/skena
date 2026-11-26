@@ -1,0 +1,57 @@
+const std = @import("std");
+const window = @import("platform/window.zig");
+const canvas = @import("graphics/canvas.zig");
+const style = @import("graphics/style.zig");
+const vm = @import("dsl/runtime.zig");
+const screen_manager = @import("ui/screen_manager.zig");
+
+pub const AppEvent = window.AppEvent;
+
+fn handleEvent(ev: AppEvent) void {
+    const cx = vm.getContext() orelse return;
+    screen_manager.handleEvent(cx, ev);
+}
+
+fn handleUpdate(dt_ms: f32) void {
+    vm.tick(dt_ms);
+
+    const cx = vm.getContext() orelse return;
+    screen_manager.update(cx, dt_ms);
+}
+
+fn handleRender() void {
+    const w = window.getWidth();
+    const h = window.getHeight();
+    if (canvas.beginFrame(w, h)) {
+        canvas.clear(style.Color.fromHex(0x0F172A));
+
+        screen_manager.renderActiveScreen(w, h);
+
+        canvas.endFrame();
+    }
+}
+
+pub fn main() !void {
+    try window.init("Skena Engine", 1024, 640, .GL);
+    defer window.destroy();
+
+    try canvas.init(.GL);
+    defer canvas.destroy();
+
+    try vm.init();
+    defer {
+        screen_manager.deinitAll(vm.getContext());
+        vm.destroy();
+    }
+
+    vm.evalFile("assets/main.js");
+    if (vm.getContext()) |cx| {
+        screen_manager.bootstrap(cx);
+    }
+
+    try window.run(.{
+        .on_event = handleEvent,
+        .on_update = handleUpdate,
+        .on_render = handleRender,
+    });
+}
