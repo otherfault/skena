@@ -4,7 +4,7 @@ const log = @import("../logger.zig");
 var skia_ctx: ?*c.SkenaSkiaContext = null;
 
 pub fn init() !void {
-    log.warn("VKCanvas", "Backend Skia Vulkan belum diaktifkan, gunakan .GL", .{});
+    log.warn("VKCanvas", "Backend Skia Vulkan belum diaktifkan, gunakan .GL");
 }
 
 pub fn beginFrame(_: i32, _: i32) bool {

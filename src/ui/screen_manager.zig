@@ -827,7 +827,7 @@ fn queueNavigation(
     if (op != .pop) {
         const name = name_opt orelse return;
         target_idx = findScreenIndex(name) orelse {
-            log.err("Screen", "Screen '{s}' tidak ditemukan", .{name});
+            log.errParts("Screen", .{ "Screen ", name, " tidak ditemukan" });
             return;
         };
     }

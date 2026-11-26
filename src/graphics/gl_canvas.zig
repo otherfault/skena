@@ -7,10 +7,10 @@ pub fn init() !void {
     if (skia_ctx != null) return;
 
     skia_ctx = c.skia_gl_create() orelse {
-        log.err("GLCanvas", "Gagal membuat konteks Skia OpenGL!", .{});
+        log.err("GLCanvas", "Gagal membuat konteks Skia OpenGL!");
         return error.SkiaGLInitFailed;
     };
-    log.info("GLCanvas", "Skia GPU OpenGL context siap", .{});
+    log.info("GLCanvas", "Skia GPU OpenGL context siap");
 }
 
 pub fn beginFrame(width: i32, height: i32) bool {
@@ -32,6 +32,6 @@ pub fn destroy() void {
     if (skia_ctx) |ctx| {
         c.skia_gl_destroy(ctx);
         skia_ctx = null;
-        log.info("GLCanvas", "Skia GPU OpenGL context dihancurkan", .{});
+        log.info("GLCanvas", "Skia GPU OpenGL context dihancurkan");
     }
 }

@@ -5,6 +5,7 @@ const window = @import("../platform/window.zig");
 const runtime = @import("runtime.zig");
 const control = @import("control_binding.zig");
 const screen_manager = @import("../ui/screen_manager.zig");
+const fetch_binding = @import("fetch_binding.zig");
 
 const LogLevel = enum { info, warn, err };
 
@@ -29,9 +30,9 @@ fn logJsArgs(c: *qjs.JSContext, level: LogLevel, argc: c_int, argv: [*c]qjs.JSVa
 
     const msg = buf[0..pos];
     switch (level) {
-        .info => log.info("JS", "{s}", .{msg}),
-        .warn => log.warn("JS", "{s}", .{msg}),
-        .err => log.err("JS", "{s}", .{msg}),
+        .info => log.info("JS", msg),
+        .warn => log.warn("JS", msg),
+        .err => log.err("JS", msg),
     }
 }
 
@@ -264,6 +265,8 @@ pub fn register(c: *qjs.JSContext) void {
     _ = qjs.JS_SetPropertyStr(c, win_obj, "quit", runtime.jsNewCFunction(c, jsWindowQuit, "quit", 0));
     _ = qjs.JS_SetPropertyStr(c, win_obj, "screen", screen_manager.createScreenNamespace(c));
     _ = qjs.JS_SetPropertyStr(c, global, "window", win_obj);
+
+    _ = qjs.JS_SetPropertyStr(c, global, "fetch", runtime.jsNewCFunction(c, fetch_binding.jsFetch, "fetch", 2));
 
     _ = qjs.JS_SetPropertyStr(c, global, "setTimeout", runtime.jsNewCFunction(c, jsSetTimeout, "setTimeout", 2));
     _ = qjs.JS_SetPropertyStr(c, global, "setTimeOut", runtime.jsNewCFunction(c, jsSetTimeout, "setTimeOut", 2));

@@ -4,6 +4,7 @@ const sdl = @import("sdl3");
 const log = @import("../logger.zig");
 const error_tracker = @import("../error_tracker.zig");
 const core_binding = @import("core_binding.zig");
+const async_task = @import("../async_task.zig");
 
 var rt: ?*qjs.JSRuntime = null;
 var ctx: ?*qjs.JSContext = null;
@@ -11,6 +12,11 @@ var ctx: ?*qjs.JSContext = null;
 pub const JS_UNDEFINED = qjs.JSValue{
     .u = std.mem.zeroes(qjs.JSValueUnion),
     .tag = qjs.JS_TAG_UNDEFINED,
+};
+
+pub const JS_NULL = qjs.JSValue{
+    .u = std.mem.zeroes(qjs.JSValueUnion),
+    .tag = qjs.JS_TAG_NULL,
 };
 
 pub fn jsIsException(val: qjs.JSValue) bool {
@@ -24,6 +30,8 @@ pub fn jsNewCFunction(c: *qjs.JSContext, func: qjs.JSCFunction, name: [*:0]const
 pub fn jsToCString(c: *qjs.JSContext, val: qjs.JSValue) ?[*:0]const u8 {
     return qjs.JS_ToCStringLen2(c, null, val, false);
 }
+
+// --- Ekstraksi Lokasi & Pelacakan Error JS ---
 
 fn parseLocationFromLine(line: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -63,88 +71,43 @@ pub fn extractTopLocation(stack_slice: []const u8) ?[]const u8 {
     return null;
 }
 
-fn appendTraceText(buf: []u8, pos: *usize, text: []const u8) void {
-    if (pos.* >= buf.len or text.len == 0) return;
-    const n = @min(buf.len - pos.*, text.len);
-    @memcpy(buf[pos.* .. pos.* + n], text[0..n]);
-    pos.* += n;
-}
+fn appendCauseChain(c: *qjs.JSContext, root_err: qjs.JSValue, builder: *error_tracker.EntryBuilder) void {
+    if (root_err.tag != qjs.JS_TAG_OBJECT) return;
 
-fn appendStackFrames(buf: []u8, pos: *usize, stack_slice: []const u8) void {
-    var lines = std.mem.tokenizeScalar(u8, stack_slice, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0) continue;
-        appendTraceText(buf, pos, line);
-        appendTraceText(buf, pos, "\n");
-    }
-}
+    var current_err = qjs.JS_GetPropertyStr(c, root_err, "cause");
+    var depth: usize = 0;
+    while (depth < 8 and current_err.tag != qjs.JS_TAG_UNDEFINED and current_err.tag != qjs.JS_TAG_NULL) : (depth += 1) {
+        defer qjs.JS_FreeValue(c, current_err);
 
-pub fn trackJsErrorValue(c: *qjs.JSContext, err_val: qjs.JSValue, fallback_file: []const u8) void {
-    var msg_slice: []const u8 = "(Unknown JS Error)";
-    var msg_ptr_opt: ?[*:0]const u8 = null;
-    defer if (msg_ptr_opt) |p| qjs.JS_FreeCString(c, p);
-
-    if (jsToCString(c, err_val)) |mp| {
-        msg_ptr_opt = mp;
-        msg_slice = std.mem.span(mp);
-    }
-
-    var stack_ptr_opt: ?[*:0]const u8 = null;
-    defer if (stack_ptr_opt) |p| qjs.JS_FreeCString(c, p);
-
-    var stack_slice: []const u8 = "";
-    const stack_val = qjs.JS_GetPropertyStr(c, err_val, "stack");
-    defer qjs.JS_FreeValue(c, stack_val);
-    if (stack_val.tag != qjs.JS_TAG_UNDEFINED and stack_val.tag != qjs.JS_TAG_NULL) {
-        if (jsToCString(c, stack_val)) |sp| {
-            stack_ptr_opt = sp;
-            stack_slice = std.mem.span(sp);
+        if (jsToCString(c, current_err)) |cause_msg_ptr| {
+            defer qjs.JS_FreeCString(c, cause_msg_ptr);
+            builder.appendTrace("Caused by: ");
+            builder.appendTrace(std.mem.span(cause_msg_ptr));
+            builder.appendTrace("\n");
         }
-    }
 
-    // Susun seluruh stack trace dari frame teratas hingga terbawah
-    var full_trace_buf: [4096]u8 = undefined;
-    var trace_pos: usize = 0;
-    appendStackFrames(&full_trace_buf, &trace_pos, stack_slice);
-
-    // Telusuri rantai `err.cause` jika error dibungkus ulang
-    if (err_val.tag == qjs.JS_TAG_OBJECT) {
-        var current_err = qjs.JS_GetPropertyStr(c, err_val, "cause");
-        var depth: usize = 0;
-        while (depth < 8 and current_err.tag != qjs.JS_TAG_UNDEFINED and current_err.tag != qjs.JS_TAG_NULL) : (depth += 1) {
-            defer qjs.JS_FreeValue(c, current_err);
-
-            if (jsToCString(c, current_err)) |cause_msg_ptr| {
-                defer qjs.JS_FreeCString(c, cause_msg_ptr);
-                appendTraceText(&full_trace_buf, &trace_pos, "Caused by: ");
-                appendTraceText(&full_trace_buf, &trace_pos, std.mem.span(cause_msg_ptr));
-                appendTraceText(&full_trace_buf, &trace_pos, "\n");
-            }
-
-            if (current_err.tag == qjs.JS_TAG_OBJECT) {
-                const cause_stack = qjs.JS_GetPropertyStr(c, current_err, "stack");
-                defer qjs.JS_FreeValue(c, cause_stack);
-                if (cause_stack.tag != qjs.JS_TAG_UNDEFINED and cause_stack.tag != qjs.JS_TAG_NULL) {
-                    if (jsToCString(c, cause_stack)) |cs_ptr| {
-                        defer qjs.JS_FreeCString(c, cs_ptr);
-                        appendStackFrames(&full_trace_buf, &trace_pos, std.mem.span(cs_ptr));
-                    }
+        if (current_err.tag == qjs.JS_TAG_OBJECT) {
+            const cause_stack = qjs.JS_GetPropertyStr(c, current_err, "stack");
+            defer qjs.JS_FreeValue(c, cause_stack);
+            if (cause_stack.tag != qjs.JS_TAG_UNDEFINED and cause_stack.tag != qjs.JS_TAG_NULL) {
+                if (jsToCString(c, cause_stack)) |cs_ptr| {
+                    defer qjs.JS_FreeCString(c, cs_ptr);
+                    builder.appendTraceLines(std.mem.span(cs_ptr));
                 }
-                current_err = qjs.JS_GetPropertyStr(c, current_err, "cause");
-            } else {
-                current_err = JS_UNDEFINED;
             }
+            current_err = qjs.JS_GetPropertyStr(c, current_err, "cause");
+        } else {
+            current_err = JS_UNDEFINED;
         }
     }
+}
 
-    const full_trace = full_trace_buf[0..trace_pos];
-
-    if (extractTopLocation(stack_slice)) |loc| {
-        error_tracker.recordDetailed(.script, loc, msg_slice, full_trace);
-        return;
-    }
-
+fn setFallbackLocation(
+    c: *qjs.JSContext,
+    err_val: qjs.JSValue,
+    fallback_file: []const u8,
+    builder: *error_tracker.EntryBuilder,
+) void {
     var file_slice: []const u8 = fallback_file;
     var file_ptr_opt: ?[*:0]const u8 = null;
     defer if (file_ptr_opt) |p| qjs.JS_FreeCString(c, p);
@@ -165,13 +128,48 @@ pub fn trackJsErrorValue(c: *qjs.JSContext, err_val: qjs.JSValue, fallback_file:
         _ = qjs.JS_ToInt32(c, &line_num, line_val);
     }
 
-    var loc_buf: [256]u8 = undefined;
-    const final_loc = if (file_slice.len > 0 and line_num > 0)
-        (std.fmt.bufPrint(&loc_buf, "{s}:{d}", .{ file_slice, line_num }) catch file_slice)
-    else
-        file_slice;
+    if (file_slice.len > 0 and line_num > 0) {
+        builder.setLocationWithLine(file_slice, line_num);
+    } else {
+        builder.setLocation(file_slice);
+    }
+}
 
-    error_tracker.recordDetailed(.script, final_loc, msg_slice, full_trace);
+pub fn trackJsErrorValue(c: *qjs.JSContext, err_val: qjs.JSValue, fallback_file: []const u8) void {
+    var msg_slice: []const u8 = "(Unknown JS Error)";
+    var msg_ptr_opt: ?[*:0]const u8 = null;
+    defer if (msg_ptr_opt) |p| qjs.JS_FreeCString(c, p);
+
+    if (jsToCString(c, err_val)) |mp| {
+        msg_ptr_opt = mp;
+        msg_slice = std.mem.span(mp);
+    }
+
+    var builder = error_tracker.begin(.script, msg_slice);
+
+    var stack_ptr_opt: ?[*:0]const u8 = null;
+    defer if (stack_ptr_opt) |p| qjs.JS_FreeCString(c, p);
+
+    var stack_slice: []const u8 = "";
+    const stack_val = qjs.JS_GetPropertyStr(c, err_val, "stack");
+    defer qjs.JS_FreeValue(c, stack_val);
+    if (stack_val.tag != qjs.JS_TAG_UNDEFINED and stack_val.tag != qjs.JS_TAG_NULL) {
+        if (jsToCString(c, stack_val)) |sp| {
+            stack_ptr_opt = sp;
+            stack_slice = std.mem.span(sp);
+        }
+    }
+
+    builder.appendTraceLines(stack_slice);
+    appendCauseChain(c, err_val, &builder);
+
+    if (extractTopLocation(stack_slice)) |loc| {
+        builder.setLocation(loc);
+    } else {
+        setFallbackLocation(c, err_val, fallback_file, &builder);
+    }
+
+    builder.commit();
 }
 
 pub fn handleException(c: *qjs.JSContext, fallback_file: []const u8) void {
@@ -242,7 +240,7 @@ pub fn init() !void {
     if (ctx != null) return;
 
     rt = qjs.JS_NewRuntime() orelse {
-        error_tracker.record(.script, "runtime.zig", "Gagal membuat JSRuntime!");
+        error_tracker.record(.system, "runtime.zig", "Gagal membuat JSRuntime!");
         return error.JSRuntimeInitFailed;
     };
     errdefer {
@@ -254,12 +252,13 @@ pub fn init() !void {
     qjs.JS_SetHostPromiseRejectionTracker(rt.?, &promiseRejectionTracker, null);
 
     ctx = qjs.JS_NewContext(rt) orelse {
-        error_tracker.record(.script, "runtime.zig", "Gagal membuat JSContext!");
+        error_tracker.record(.system, "runtime.zig", "Gagal membuat JSContext!");
         return error.JSContextInitFailed;
     };
 
     core_binding.register(ctx.?);
-    log.info("QuickJS", "VM JavaScript siap", .{});
+    try async_task.init(0);
+    log.info("QuickJS", "VM JavaScript siap");
 }
 
 pub fn evalScript(code: [:0]const u8, filename: [*:0]const u8) void {
@@ -305,6 +304,8 @@ pub fn tick(dt_ms: f32) void {
     // 1. Majukan timer (setTimeout / setInterval)
     core_binding.tickTimers(c, dt_ms);
 
+    _ = async_task.poll(c);
+
     // 2. Jalankan seluruh Promise microtasks (resume `async` / `await`)
     var pending_ctx: ?*qjs.JSContext = null;
     while (qjs.JS_ExecutePendingJob(r, &pending_ctx) > 0) {}
@@ -316,13 +317,16 @@ pub fn getContext() ?*qjs.JSContext {
 
 pub fn destroy() void {
     if (ctx) |c| {
+        async_task.shutdown(c);
         core_binding.clearAllTimers(c);
         qjs.JS_FreeContext(c);
         ctx = null;
+    } else {
+        async_task.shutdown(null);
     }
     if (rt) |r| {
         qjs.JS_FreeRuntime(r);
         rt = null;
     }
-    log.info("QuickJS", "VM JavaScript dihancurkan", .{});
+    log.info("QuickJS", "VM JavaScript dihancurkan");
 }

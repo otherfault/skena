@@ -56,24 +56,71 @@ fn copyBounded(dst: []u8, src: []const u8) usize {
     return n;
 }
 
-pub fn recordDetailed(category: Category, loc: []const u8, msg: []const u8, trace: []const u8) void {
-    if (entry_count >= MAX_ERRORS) {
-        std.mem.copyForwards(ErrorEntry, entries[0 .. MAX_ERRORS - 1], entries[1..MAX_ERRORS]);
-        entry_count = MAX_ERRORS - 1;
+fn appendBounded(dst: []u8, pos: *usize, src: []const u8) void {
+    if (pos.* >= dst.len or src.len == 0) return;
+    const n = @min(dst.len - pos.*, src.len);
+    @memcpy(dst[pos.* .. pos.* + n], src[0..n]);
+    pos.* += n;
+}
+
+/// Builder zero-copy untuk menyusun entri error langsung di slot ring-buffer
+pub const EntryBuilder = struct {
+    entry: *ErrorEntry,
+
+    pub fn setLocation(self: *EntryBuilder, loc: []const u8) void {
+        self.entry.loc_len = copyBounded(&self.entry.loc_buf, loc);
     }
 
-    var item = &entries[entry_count];
-    item.category = category;
-    item.timestamp_ms = sdl.SDL_GetTicks();
-    item.loc_len = copyBounded(&item.loc_buf, loc);
-    item.msg_len = copyBounded(&item.msg_buf, msg);
-    item.trace_len = copyBounded(&item.trace_buf, trace);
-    entry_count += 1;
+    pub fn setLocationWithLine(self: *EntryBuilder, file: []const u8, line_num: i32) void {
+        var pos: usize = 0;
+        appendBounded(&self.entry.loc_buf, &pos, file);
+        if (file.len > 0 and line_num > 0) {
+            appendBounded(&self.entry.loc_buf, &pos, ":");
+            var num_tmp: [16]u8 = undefined;
+            var idx: usize = num_tmp.len;
+            var v: u32 = @intCast(line_num);
+            while (true) {
+                idx -= 1;
+                num_tmp[idx] = @intCast('0' + (v % 10));
+                v /= 10;
+                if (v == 0) break;
+            }
+            appendBounded(&self.entry.loc_buf, &pos, num_tmp[idx..]);
+        }
+        self.entry.loc_len = pos;
+    }
+
+    pub fn appendTrace(self: *EntryBuilder, text: []const u8) void {
+        appendBounded(&self.entry.trace_buf, &self.entry.trace_len, text);
+    }
+
+    pub fn appendTraceLines(self: *EntryBuilder, raw_stack: []const u8) void {
+        if (raw_stack.len == 0) return;
+        var lines = std.mem.tokenizeScalar(u8, raw_stack, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            self.appendTrace(line);
+            self.appendTrace("\n");
+        }
+    }
+
+    pub fn commit(self: *EntryBuilder) void {
+        self.entry.timestamp_ms = sdl.SDL_GetTicks();
+        entry_count += 1;
+        emitToLogger(self.entry);
+    }
+};
+
+fn emitToLogger(item: *const ErrorEntry) void {
+    const loc = item.location();
+    const msg = item.message();
+    const trace = item.stackTrace();
 
     if (loc.len > 0) {
-        log.err("Tracker", "[{s}] {s} -> {s}", .{ category.label(), loc, msg });
+        log.errParts("Tracker", .{ "[", item.category.label(), "] ", loc, " -> ", msg });
     } else {
-        log.err("Tracker", "[{s}] {s}", .{ category.label(), msg });
+        log.errParts("Tracker", .{ "[", item.category.label(), "] ", msg });
     }
 
     if (trace.len > 0) {
@@ -82,10 +129,33 @@ pub fn recordDetailed(category: Category, loc: []const u8, msg: []const u8, trac
         while (lines.next()) |raw_line| {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
-            log.err("Tracker", "  #{d} {s}", .{ frame_idx, line });
+            log.errParts("Tracker", .{ "  #", frame_idx, " ", line });
             frame_idx += 1;
         }
     }
+}
+
+pub fn begin(category: Category, msg: []const u8) EntryBuilder {
+    if (entry_count >= MAX_ERRORS) {
+        std.mem.copyForwards(ErrorEntry, entries[0 .. MAX_ERRORS - 1], entries[1..MAX_ERRORS]);
+        entry_count = MAX_ERRORS - 1;
+    }
+
+    const item = &entries[entry_count];
+    item.category = category;
+    item.timestamp_ms = 0;
+    item.loc_len = 0;
+    item.trace_len = 0;
+    item.msg_len = copyBounded(&item.msg_buf, msg);
+
+    return .{ .entry = item };
+}
+
+pub fn recordDetailed(category: Category, loc: []const u8, msg: []const u8, trace: []const u8) void {
+    var builder = begin(category, msg);
+    builder.setLocation(loc);
+    builder.appendTraceLines(trace);
+    builder.commit();
 }
 
 pub fn record(category: Category, loc: []const u8, msg: []const u8) void {

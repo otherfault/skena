@@ -706,7 +706,7 @@ pub const List = struct {
         if (@hasField(window.AppEvent, "MouseWheel")) {
             if (ev == .MouseWheel) {
                 const w = ev.MouseWheel;
-                if (self.scrollable and owner.contains(w.x, w.y)) {
+                if (self.scrollable and self.maxScrollOffset() > 0.5 and owner.contains(w.x, w.y)) {
                     if (self.dispatchToChildren(cx, ev)) return true;
                     const delta = if (self.direction == .vertical)
                         -w.dy * self.wheel_speed
