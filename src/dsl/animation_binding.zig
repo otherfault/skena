@@ -1,6 +1,7 @@
 const std = @import("std");
 const qjs = @import("qjs");
 const runtime = @import("runtime.zig");
+const js_value = @import("js_value.zig");
 const animation = @import("../ui/animation.zig");
 const widget_pool = @import("../ui/widget/widget_pool.zig");
 const Widget = @import("../ui/widget/widget.zig").Widget;
@@ -317,7 +318,7 @@ fn jsAnimationCreate(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]
     }
 
     const handle = animation.create(spec) orelse {
-        if (spec.on_complete.tag >= 0) qjs.JS_FreeValue(cx, spec.on_complete);
+        js_value.free(cx, spec.on_complete);
         return qjs.JS_ThrowRangeError(cx, "Batas maksimum animasi tercapai");
     };
     return wrapAnimationHandle(cx, handle);
@@ -356,7 +357,7 @@ fn jsAnimationSequence(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*
     }
 
     const handle = animation.createSequence(step_handles[0..count], spec) orelse {
-        if (spec.on_complete.tag >= 0) qjs.JS_FreeValue(cx, spec.on_complete);
+        js_value.free(cx, spec.on_complete);
         return qjs.JS_ThrowRangeError(cx, "Batas maksimum animasi tercapai");
     };
     return wrapAnimationHandle(cx, handle);

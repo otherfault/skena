@@ -1,6 +1,7 @@
 const std = @import("std");
 const qjs = @import("qjs");
 const runtime = @import("../dsl/runtime.zig");
+const js_value = @import("../dsl/js_value.zig");
 const widget_pool = @import("widget/widget_pool.zig");
 const WidgetHandle = widget_pool.WidgetHandle;
 
@@ -189,9 +190,7 @@ pub fn getSpec(h: AnimationHandle) ?*AnimationSpec {
 
 pub fn setOnComplete(cx: *qjs.JSContext, h: AnimationHandle, cb: qjs.JSValue) void {
     const slot = getSlot(h) orelse return;
-    if (slot.spec.on_complete.tag >= 0) {
-        qjs.JS_FreeValue(cx, slot.spec.on_complete);
-    }
+    js_value.free(cx, slot.spec.on_complete);
     slot.spec.on_complete = if (qjs.JS_IsFunction(cx, cb))
         qjs.JS_DupValue(cx, cb)
     else
@@ -336,9 +335,7 @@ pub fn destroy(cx: ?*qjs.JSContext, h: AnimationHandle) void {
         }
     }
 
-    if (slot.spec.on_complete.tag >= 0) {
-        if (cx) |c| qjs.JS_FreeValue(c, slot.spec.on_complete);
-    }
+    js_value.free(cx, slot.spec.on_complete);
 
     const next_gen = slot.generation +% 1;
     slot.* = .{ .generation = if (next_gen == 0) 1 else next_gen };
@@ -346,9 +343,7 @@ pub fn destroy(cx: ?*qjs.JSContext, h: AnimationHandle) void {
 
 pub fn destroyAll(cx: ?*qjs.JSContext) void {
     for (&pool) |*slot| {
-        if (slot.active and slot.spec.on_complete.tag >= 0) {
-            if (cx) |c| qjs.JS_FreeValue(c, slot.spec.on_complete);
-        }
+        if (slot.active) js_value.free(cx, slot.spec.on_complete);
         const next_gen = slot.generation +% 1;
         slot.* = .{ .generation = if (next_gen == 0) 1 else next_gen };
     }

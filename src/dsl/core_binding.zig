@@ -3,6 +3,7 @@ const qjs = @import("qjs");
 const log = @import("../logger.zig");
 const window = @import("../platform/window.zig");
 const runtime = @import("runtime.zig");
+const js_value = @import("js_value.zig");
 const control = @import("control_binding.zig");
 const screen_manager = @import("../ui/screen_manager.zig");
 const fetch_binding = @import("fetch_binding.zig");
@@ -250,7 +251,7 @@ fn jsRender(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, args: [*c]qjs.JSVal
 
 pub fn register(c: *qjs.JSContext) void {
     const global = qjs.JS_GetGlobalObject(c);
-    defer if (global.tag >= 0) qjs.JS_FreeValue(c, global);
+    defer js_value.free(c, global);
 
     const console_obj = qjs.JS_NewObject(c);
     _ = qjs.JS_SetPropertyStr(c, console_obj, "log", runtime.jsNewCFunction(c, jsConsoleLog, "log", 1));

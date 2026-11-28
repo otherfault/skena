@@ -3,6 +3,7 @@ const qjs = @import("qjs");
 const sdl = @import("sdl3");
 const log = @import("../logger.zig");
 const error_tracker = @import("../error_tracker.zig");
+const js_value = @import("js_value.zig");
 const core_binding = @import("core_binding.zig");
 const async_task = @import("../async_task.zig");
 
@@ -77,25 +78,29 @@ fn appendCauseChain(c: *qjs.JSContext, root_err: qjs.JSValue, builder: *error_tr
     var current_err = qjs.JS_GetPropertyStr(c, root_err, "cause");
     var depth: usize = 0;
     while (depth < 8 and current_err.tag != qjs.JS_TAG_UNDEFINED and current_err.tag != qjs.JS_TAG_NULL) : (depth += 1) {
-        defer qjs.JS_FreeValue(c, current_err);
+        // Tangkap nilai iterasi ini: `defer` dievaluasi saat scope keluar,
+        // jadi jika memakai `current_err` langsung, nilai `cause` berikutnya
+        // yang akan di-free (use-after-free pada iterasi berikutnya).
+        const err = current_err;
+        defer js_value.free(c, err);
 
-        if (jsToCString(c, current_err)) |cause_msg_ptr| {
+        if (jsToCString(c, err)) |cause_msg_ptr| {
             defer qjs.JS_FreeCString(c, cause_msg_ptr);
             builder.appendTrace("Caused by: ");
             builder.appendTrace(std.mem.span(cause_msg_ptr));
             builder.appendTrace("\n");
         }
 
-        if (current_err.tag == qjs.JS_TAG_OBJECT) {
-            const cause_stack = qjs.JS_GetPropertyStr(c, current_err, "stack");
-            defer qjs.JS_FreeValue(c, cause_stack);
+        if (err.tag == qjs.JS_TAG_OBJECT) {
+            const cause_stack = qjs.JS_GetPropertyStr(c, err, "stack");
+            defer js_value.free(c, cause_stack);
             if (cause_stack.tag != qjs.JS_TAG_UNDEFINED and cause_stack.tag != qjs.JS_TAG_NULL) {
                 if (jsToCString(c, cause_stack)) |cs_ptr| {
                     defer qjs.JS_FreeCString(c, cs_ptr);
                     builder.appendTraceLines(std.mem.span(cs_ptr));
                 }
             }
-            current_err = qjs.JS_GetPropertyStr(c, current_err, "cause");
+            current_err = qjs.JS_GetPropertyStr(c, err, "cause");
         } else {
             current_err = JS_UNDEFINED;
         }

@@ -6,6 +6,39 @@ const http = @import("../network/http.zig");
 
 const allocator = std.heap.page_allocator;
 
+fn freeHeaders(headers: []std.http.Header) void {
+    for (headers) |h| {
+        allocator.free(h.name);
+        allocator.free(h.value);
+    }
+    if (headers.len > 0) allocator.free(headers);
+}
+
+/// Buffer native yang dikumpulkan saat parsing opsi fetch. Satu pemilik saja:
+/// di-free oleh parseFetchOptions saat error, atau dipindah ke FetchJob.
+const FetchOptions = struct {
+    url: []u8 = &.{},
+    method: []u8 = &.{},
+    headers: []std.http.Header = &.{},
+    body: ?[]u8 = null,
+    max_response_bytes: usize = 16 * 1024 * 1024,
+
+    fn deinit(self: *FetchOptions) void {
+        if (self.url.len > 0) allocator.free(self.url);
+        if (self.method.len > 0) allocator.free(self.method);
+        freeHeaders(self.headers);
+        if (self.body) |b| allocator.free(b);
+        self.* = .{};
+    }
+
+    /// Pindahkan kepemilikan ke FetchJob tanpa menyalin.
+    fn disown(self: *FetchOptions) FetchOptions {
+        const owned = self.*;
+        self.* = .{};
+        return owned;
+    }
+};
+
 const FetchJob = struct {
     url: []u8,
     method: []u8,
@@ -19,18 +52,10 @@ const FetchJob = struct {
     response: http.ResponseData = .{},
 
     fn freeRequestData(self: *FetchJob) void {
-        allocator.free(self.url);
-        allocator.free(self.method);
-        for (self.headers) |h| {
-            allocator.free(h.name);
-            allocator.free(h.value);
-        }
-        if (self.headers.len > 0) {
-            allocator.free(self.headers);
-        }
-        if (self.body) |b| {
-            allocator.free(b);
-        }
+        if (self.url.len > 0) allocator.free(self.url);
+        if (self.method.len > 0) allocator.free(self.method);
+        freeHeaders(self.headers);
+        if (self.body) |b| allocator.free(b);
     }
 
     fn destroy(self: *FetchJob, cx: ?*qjs.JSContext) void {
@@ -385,80 +410,89 @@ fn extractBodyBytes(cx: *qjs.JSContext, body_val: qjs.JSValue) !?[]u8 {
     return try allocator.dupe(u8, std.mem.span(str_ptr));
 }
 
-pub fn jsFetch(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
-    const cx = c orelse return runtime.JS_UNDEFINED;
+const FetchParseError = error{
+    MissingUrl,
+    InvalidUrl,
+    InvalidHeaders,
+    InvalidBody,
+    OutOfMemory,
+};
+
+fn fetchErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.MissingUrl => "fetch() membutuhkan URL",
+        error.InvalidUrl => "URL tidak valid",
+        error.InvalidHeaders => "Gagal membaca headers",
+        error.InvalidBody => "Gagal membaca body",
+        error.OutOfMemory => "OutOfMemory",
+        else => "Gagal memproses fetch",
+    };
+}
+
+/// Parsing berada di fungsi error-union agar `errdefer` benar-benar jalan.
+/// Di jsFetch sebelumnya errdefer tidak pernah aktif karena fungsi
+/// mengembalikan JSValue, bukan error union.
+fn parseFetchOptions(cx: *qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue) !FetchOptions {
     if (argc < 1 or argv[0].tag == qjs.JS_TAG_UNDEFINED or argv[0].tag == qjs.JS_TAG_NULL) {
-        return makeRejectedErrorPromise(cx, "fetch() membutuhkan URL");
+        return error.MissingUrl;
     }
 
-    const url_ptr = runtime.jsToCString(cx, argv[0]) orelse {
-        return makeRejectedErrorPromise(cx, "URL tidak valid");
-    };
+    const url_ptr = runtime.jsToCString(cx, argv[0]) orelse return error.InvalidUrl;
     defer qjs.JS_FreeCString(cx, url_ptr);
 
-    const url_dup = allocator.dupe(u8, std.mem.span(url_ptr)) catch {
-        return makeRejectedErrorPromise(cx, "OutOfMemory");
-    };
-    errdefer allocator.free(url_dup);
+    var opts = FetchOptions{};
+    errdefer opts.deinit();
 
-    var method_slice: []const u8 = "GET";
+    opts.url = try allocator.dupe(u8, std.mem.span(url_ptr));
+    opts.method = try allocator.dupe(u8, "GET");
+
     var method_ptr_opt: ?[*:0]const u8 = null;
     defer if (method_ptr_opt) |p| qjs.JS_FreeCString(cx, p);
 
-    var headers: []std.http.Header = &.{};
-    errdefer {
-        for (headers) |h| {
-            allocator.free(h.name);
-            allocator.free(h.value);
-        }
-        if (headers.len > 0) allocator.free(headers);
-    }
-
-    var body: ?[]u8 = null;
-    errdefer if (body) |b| allocator.free(b);
-
-    var max_bytes: usize = 16 * 1024 * 1024;
-
     if (argc >= 2 and argv[1].tag == qjs.JS_TAG_OBJECT) {
-        const opts = argv[1];
+        const js_opts = argv[1];
 
-        const method_val = qjs.JS_GetPropertyStr(cx, opts, "method");
+        const method_val = qjs.JS_GetPropertyStr(cx, js_opts, "method");
         defer qjs.JS_FreeValue(cx, method_val);
         if (method_val.tag != qjs.JS_TAG_UNDEFINED and method_val.tag != qjs.JS_TAG_NULL) {
             if (runtime.jsToCString(cx, method_val)) |mp| {
                 method_ptr_opt = mp;
-                method_slice = std.mem.span(mp);
+                const new_method = try allocator.dupe(u8, std.mem.span(mp));
+                allocator.free(opts.method);
+                opts.method = new_method;
             }
         }
 
-        const headers_val = qjs.JS_GetPropertyStr(cx, opts, "headers");
+        const headers_val = qjs.JS_GetPropertyStr(cx, js_opts, "headers");
         defer qjs.JS_FreeValue(cx, headers_val);
         if (headers_val.tag == qjs.JS_TAG_OBJECT) {
-            headers = extractHeadersFromObject(cx, headers_val) catch {
-                return makeRejectedErrorPromise(cx, "Gagal membaca headers");
-            };
+            opts.headers = extractHeadersFromObject(cx, headers_val) catch return error.InvalidHeaders;
         }
 
-        const body_val = qjs.JS_GetPropertyStr(cx, opts, "body");
+        const body_val = qjs.JS_GetPropertyStr(cx, js_opts, "body");
         defer qjs.JS_FreeValue(cx, body_val);
-        body = extractBodyBytes(cx, body_val) catch {
-            return makeRejectedErrorPromise(cx, "Gagal membaca body");
-        };
+        opts.body = extractBodyBytes(cx, body_val) catch return error.InvalidBody;
 
-        const max_val = qjs.JS_GetPropertyStr(cx, opts, "maxBytes");
+        const max_val = qjs.JS_GetPropertyStr(cx, js_opts, "maxBytes");
         defer qjs.JS_FreeValue(cx, max_val);
         if (max_val.tag != qjs.JS_TAG_UNDEFINED and max_val.tag != qjs.JS_TAG_NULL) {
             var mb_i64: i64 = 0;
             if (qjs.JS_ToInt64(cx, &mb_i64, max_val) == 0 and mb_i64 > 0) {
-                max_bytes = @intCast(mb_i64);
+                opts.max_response_bytes = @intCast(mb_i64);
             }
         }
     }
 
-    const method_dup = allocator.dupe(u8, method_slice) catch {
-        return makeRejectedErrorPromise(cx, "OutOfMemory");
+    return opts;
+}
+
+pub fn jsFetch(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    const cx = c orelse return runtime.JS_UNDEFINED;
+
+    var opts = parseFetchOptions(cx, argc, argv) catch |err| {
+        return makeRejectedErrorPromise(cx, fetchErrorMessage(err));
     };
-    errdefer allocator.free(method_dup);
+    defer opts.deinit();
 
     var resolving_funcs: [2]qjs.JSValue = .{ runtime.JS_UNDEFINED, runtime.JS_UNDEFINED };
     const promise = qjs.JS_NewPromiseCapability(cx, &resolving_funcs);
@@ -473,12 +507,13 @@ pub fn jsFetch(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JS
         return makeRejectedErrorPromise(cx, "OutOfMemory");
     };
 
+    const owned = opts.disown();
     job.* = .{
-        .url = url_dup,
-        .method = method_dup,
-        .headers = headers,
-        .body = body,
-        .max_response_bytes = max_bytes,
+        .url = owned.url,
+        .method = owned.method,
+        .headers = owned.headers,
+        .body = owned.body,
+        .max_response_bytes = owned.max_response_bytes,
         .resolve_fn = resolving_funcs[0],
         .reject_fn = resolving_funcs[1],
     };

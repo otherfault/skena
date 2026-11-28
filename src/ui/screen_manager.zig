@@ -4,6 +4,7 @@ const window = @import("../platform/window.zig");
 const canvas = @import("../graphics/canvas.zig");
 const style = @import("../graphics/style.zig");
 const runtime = @import("../dsl/runtime.zig");
+const js_value = @import("../dsl/js_value.zig");
 const control = @import("../dsl/control_binding.zig");
 const log = @import("../logger.zig");
 const animation = @import("animation.zig");
@@ -587,13 +588,13 @@ fn destroyScreenNow(cx: *qjs.JSContext, target_idx: usize) void {
         scr.control_root = null;
     }
 
-    if (scr.control_builder.tag >= 0) qjs.JS_FreeValue(cx, scr.control_builder);
-    if (scr.on_ready.tag >= 0) qjs.JS_FreeValue(cx, scr.on_ready);
-    if (scr.on_resumed.tag >= 0) qjs.JS_FreeValue(cx, scr.on_resumed);
-    if (scr.on_paused.tag >= 0) qjs.JS_FreeValue(cx, scr.on_paused);
-    if (scr.on_destroyed.tag >= 0) qjs.JS_FreeValue(cx, scr.on_destroyed);
-    if (scr.js_control_obj.tag >= 0) qjs.JS_FreeValue(cx, scr.js_control_obj);
-    if (scr.js_screen_obj.tag >= 0) qjs.JS_FreeValue(cx, scr.js_screen_obj);
+    js_value.free(cx, scr.control_builder);
+    js_value.free(cx, scr.on_ready);
+    js_value.free(cx, scr.on_resumed);
+    js_value.free(cx, scr.on_paused);
+    js_value.free(cx, scr.on_destroyed);
+    js_value.free(cx, scr.js_control_obj);
+    js_value.free(cx, scr.js_screen_obj);
 
     scr.* = .{};
 
@@ -788,9 +789,7 @@ pub fn setControlBuilder(cx: *qjs.JSContext, screen_idx: usize, cb: qjs.JSValue)
     if (screen_idx >= MAX_SCREENS or !screens[screen_idx].active) return;
     const scr = &screens[screen_idx];
 
-    if (scr.control_builder.tag >= 0) {
-        qjs.JS_FreeValue(cx, scr.control_builder);
-    }
+    js_value.free(cx, scr.control_builder);
     scr.control_builder = qjs.JS_DupValue(cx, cb);
     scr.has_rendered_control = false;
 
@@ -940,7 +939,7 @@ fn bindScreenLifecycle(comptime field: []const u8) qjs.JSCFunction {
                 if (readOwnerScreenIndex(cx, this_val)) |idx| {
                     if (idx < MAX_SCREENS and screens[idx].active) {
                         const slot = &@field(screens[idx], field);
-                        if (slot.tag >= 0) qjs.JS_FreeValue(cx, slot.*);
+                        js_value.free(cx, slot.*);
                         slot.* = qjs.JS_DupValue(cx, argv[0]);
                     }
                 }
@@ -1042,6 +1041,11 @@ pub fn bootstrap(cx: *qjs.JSContext) void {
 }
 
 pub fn handleEvent(cx: *qjs.JSContext, ev: window.AppEvent) void {
+    // Callback JS boleh memutasi tree, tetapi penghancuran widget ditunda
+    // sampai traversal event selesai.
+    widget_pool.beginDispatch();
+    defer widget_pool.endDispatch(cx);
+
     // Abaikan input pointer/sentuh selama transisi antar-layar berlangsung
     if (active_transition.active) {
         switch (ev) {
@@ -1067,6 +1071,10 @@ pub fn handleEvent(cx: *qjs.JSContext, ev: window.AppEvent) void {
 }
 
 pub fn update(cx: *qjs.JSContext, dt_ms: f32) void {
+    // animation.tickAll memanggil onComplete JS yang bisa menghancurkan widget.
+    widget_pool.beginDispatch();
+    defer widget_pool.endDispatch(cx);
+
     animation.tickAll(cx, dt_ms);
 
     if (active_transition.active) {
@@ -1433,13 +1441,13 @@ pub fn deinitAll(cx: ?*qjs.JSContext) void {
         }
 
         if (cx) |c| {
-            if (scr.control_builder.tag >= 0) qjs.JS_FreeValue(c, scr.control_builder);
-            if (scr.on_ready.tag >= 0) qjs.JS_FreeValue(c, scr.on_ready);
-            if (scr.on_resumed.tag >= 0) qjs.JS_FreeValue(c, scr.on_resumed);
-            if (scr.on_paused.tag >= 0) qjs.JS_FreeValue(c, scr.on_paused);
-            if (scr.on_destroyed.tag >= 0) qjs.JS_FreeValue(c, scr.on_destroyed);
-            if (scr.js_control_obj.tag >= 0) qjs.JS_FreeValue(c, scr.js_control_obj);
-            if (scr.js_screen_obj.tag >= 0) qjs.JS_FreeValue(c, scr.js_screen_obj);
+            js_value.free(c, scr.control_builder);
+            js_value.free(c, scr.on_ready);
+            js_value.free(c, scr.on_resumed);
+            js_value.free(c, scr.on_paused);
+            js_value.free(c, scr.on_destroyed);
+            js_value.free(c, scr.js_control_obj);
+            js_value.free(c, scr.js_screen_obj);
         }
 
         scr.* = .{};

@@ -257,6 +257,9 @@ pub const RelativePlacement = struct {
 
 pub const Widget = struct {
     handle: widget_pool.WidgetHandle = .{ .index = 0, .generation = 0 },
+    /// Induk di tree. Dipakai untuk menolak child masuk dua kali / punya dua induk,
+    /// karena handle yang sama akan dihancurkan dua kali saat cleanup.
+    parent_handle: ?widget_pool.WidgetHandle = null,
     owner_screen_idx: ?usize = null,
 
     width: i32 = 0,

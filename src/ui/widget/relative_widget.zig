@@ -29,6 +29,7 @@ pub const Relative = struct {
 
     pub fn clearChildren(self: *Relative, cx: ?*qjs.JSContext) void {
         for (self.children.items) |h| {
+            if (widget_pool.get(h)) |child| child.parent_handle = null;
             widget_pool.destroyHandle(h, cx);
         }
         self.children.clearRetainingCapacity();

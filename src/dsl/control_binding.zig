@@ -620,22 +620,55 @@ fn bindEventField(comptime field_name: []const u8) qjs.JSCFunction {
     }.call;
 }
 
+fn sameHandle(a: widget_pool.WidgetHandle, b: widget_pool.WidgetHandle) bool {
+    return a.index == b.index and a.generation == b.generation;
+}
+
+/// Lepaskan child dari induk lama supaya satu widget hanya memiliki satu induk.
+fn detachChildFromParent(child: *Widget) void {
+    const old_handle = child.parent_handle orelse return;
+    child.parent_handle = null;
+
+    if (widget_pool.get(old_handle)) |old| {
+        const removed = switch (old.kind) {
+            .list => |*list| list.removeChild(child.handle),
+            .relative => |*rel| rel.removeChild(child.handle),
+            else => false,
+        };
+        if (removed) old.markLayoutDirty();
+    }
+}
+
+/// Satu child hanya boleh masuk satu parent. Kalau sudah terpasang di parent
+/// yang sama, operasi diabaikan (mencegah handle ganda saat cleanup).
+fn attachChildToParent(parent: *Widget, child: *Widget) bool {
+    if (sameHandle(parent.handle, child.handle)) return false;
+    if (child.parent_handle) |ph| {
+        if (sameHandle(ph, parent.handle)) return false;
+        detachChildFromParent(child);
+    }
+
+    const added = switch (parent.kind) {
+        .list => |*list| list.addChild(allocator, child.handle) catch return false,
+        .relative => |*rel| rel.addChild(allocator, child.handle) catch return false,
+        else => return false,
+    };
+    _ = added;
+    child.parent_handle = parent.handle;
+
+    if (parent.owner_screen_idx) |scr_idx| {
+        child.attachToScreen(scr_idx);
+    }
+    parent.markLayoutDirty();
+    return true;
+}
+
 fn jsContainerAddChild(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
     const cx = c orelse return runtime.JS_UNDEFINED;
     if (argc >= 1) {
         const parent = getWidgetFromJs(cx, this_val) orelse return qjs.JS_DupValue(cx, this_val);
         const child = getWidgetFromJs(cx, argv[0]) orelse return qjs.JS_DupValue(cx, this_val);
-
-        switch (parent.kind) {
-            .list => |*list| list.addChild(allocator, child.handle) catch return qjs.JS_DupValue(cx, this_val),
-            .relative => |*rel| rel.addChild(allocator, child.handle) catch return qjs.JS_DupValue(cx, this_val),
-            else => return qjs.JS_DupValue(cx, this_val),
-        }
-
-        if (parent.owner_screen_idx) |scr_idx| {
-            child.attachToScreen(scr_idx);
-        }
-        parent.markLayoutDirty();
+        _ = attachChildToParent(parent, child);
     }
     return qjs.JS_DupValue(cx, this_val);
 }
@@ -653,6 +686,7 @@ fn jsContainerRemoveChild(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int
         };
 
         if (removed) {
+            child.parent_handle = null;
             if (child.visible) {
                 if (parent.owner_screen_idx) |scr_idx| {
                     const dmg = child.damageBounds();
@@ -675,6 +709,7 @@ fn jsContainerClearChildren(c: ?*qjs.JSContext, this_val: qjs.JSValue, _: c_int,
     switch (parent.kind) {
         .list => |*list| {
             for (list.children.items) |h| {
+                if (widget_pool.get(h)) |child| child.parent_handle = null;
                 widget_pool.destroyHandle(h, cx);
             }
             list.children.clearRetainingCapacity();
@@ -714,14 +749,7 @@ fn jsContainerChildren(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, a
             const item_val = qjs.JS_GetPropertyUint32(cx, argv[0], @intCast(i));
             defer qjs.JS_FreeValue(cx, item_val);
             if (getWidgetFromJs(cx, item_val)) |child| {
-                switch (parent.kind) {
-                    .list => |*list| list.addChild(allocator, child.handle) catch break,
-                    .relative => |*rel| rel.addChild(allocator, child.handle) catch break,
-                    else => break,
-                }
-                if (parent.owner_screen_idx) |scr_idx| {
-                    child.attachToScreen(scr_idx);
-                }
+                _ = attachChildToParent(parent, child);
             }
         }
         parent.markLayoutDirty();

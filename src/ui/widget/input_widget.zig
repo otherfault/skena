@@ -24,8 +24,26 @@ pub fn clearGlobalFocus(cx: ?*qjs.JSContext) void {
             if (w.kind == .input) {
                 w.kind.input.setFocusedInternal(w, cx, false);
             }
+        } else {
+            // Handle sudah basi: tetap matikan text input SDL.
+            window.stopTextInput();
         }
     }
+}
+
+/// Dipanggil widget_pool sebelum benar-benar menghancurkan widget Input.
+pub fn clearFocusForHandle(handle: widget_pool.WidgetHandle, cx: ?*qjs.JSContext) void {
+    const focused = focused_input_handle orelse return;
+    if (focused.index != handle.index or focused.generation != handle.generation) return;
+
+    focused_input_handle = null;
+    if (widget_pool.get(focused)) |w| {
+        if (w.kind == .input) {
+            w.kind.input.setFocusedInternal(w, cx, false);
+            return;
+        }
+    }
+    window.stopTextInput();
 }
 
 /// Opsional dipanggil dari main.zig saat PointerDown/TouchDown global

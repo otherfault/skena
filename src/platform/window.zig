@@ -150,112 +150,130 @@ pub fn init(title: [*:0]const u8, width: i32, height: i32, backend: Backend) !vo
     }
 }
 
-pub fn event() ?AppEvent {
-    var sdl_ev: sdl.SDL_Event = undefined;
-    while (sdl.SDL_PollEvent(&sdl_ev)) {
-        switch (sdl_ev.type) {
-            sdl.SDL_EVENT_QUIT => {
-                running = false;
-                return .Quit;
-            },
-            sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
-                current_width = sdl_ev.window.data1;
-                current_height = sdl_ev.window.data2;
-                return .{ .Resize = .{
-                    .width = current_width,
-                    .height = current_height,
-                } };
-            },
-            sdl.SDL_EVENT_MOUSE_MOTION => {
-                return .{ .PointerMove = .{
-                    .x = sdl_ev.motion.x,
-                    .y = sdl_ev.motion.y,
-                } };
-            },
-            sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => {
-                return .{ .PointerDown = .{
-                    .x = sdl_ev.button.x,
-                    .y = sdl_ev.button.y,
-                    .button = sdl_ev.button.button,
-                } };
-            },
-            sdl.SDL_EVENT_MOUSE_BUTTON_UP => {
-                return .{ .PointerUp = .{
-                    .x = sdl_ev.button.x,
-                    .y = sdl_ev.button.y,
-                    .button = sdl_ev.button.button,
-                } };
-            },
-            sdl.SDL_EVENT_FINGER_DOWN => {
-                const tf = sdl_ev.tfinger;
-                const px = tf.x * @as(f32, @floatFromInt(current_width));
-                const py = tf.y * @as(f32, @floatFromInt(current_height));
-                upsertTouchPoint(tf.touchID, tf.fingerID, px, py, tf.pressure);
-                return .{ .TouchDown = makeTouchData(tf) };
-            },
-            sdl.SDL_EVENT_FINGER_MOTION => {
-                const tf = sdl_ev.tfinger;
-                const px = tf.x * @as(f32, @floatFromInt(current_width));
-                const py = tf.y * @as(f32, @floatFromInt(current_height));
-                upsertTouchPoint(tf.touchID, tf.fingerID, px, py, tf.pressure);
-                return .{ .TouchMove = makeTouchData(tf) };
-            },
-            sdl.SDL_EVENT_FINGER_UP => {
-                const tf = sdl_ev.tfinger;
-                removeTouchPoint(tf.fingerID);
-                return .{ .TouchUp = makeTouchData(tf) };
-            },
-            sdl.SDL_EVENT_FINGER_CANCELED => {
-                const tf = sdl_ev.tfinger;
-                removeTouchPoint(tf.fingerID);
-                return .{ .TouchCancel = makeTouchData(tf) };
-            },
-            sdl.SDL_EVENT_TEXT_INPUT => {
-                if (sdl_ev.text.text) |c_str| {
-                    const span = std.mem.span(c_str);
-                    const n: u8 = @intCast(@min(span.len, 63));
-                    var data = TextInputEventData{ .len = n };
-                    @memcpy(data.buf[0..n], span[0..n]);
-                    return .{ .TextInput = data };
+/// Terjemahkan satu SDL_Event ke AppEvent. Event internal (mis. SDL_EVENT_USER
+/// dari worker async) dikembalikan null dan tidak diteruskan ke JS.
+fn translateEvent(sdl_ev: sdl.SDL_Event) ?AppEvent {
+    switch (sdl_ev.type) {
+        sdl.SDL_EVENT_QUIT => {
+            running = false;
+            return .Quit;
+        },
+        sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
+            current_width = sdl_ev.window.data1;
+            current_height = sdl_ev.window.data2;
+            return .{ .Resize = .{
+                .width = current_width,
+                .height = current_height,
+            } };
+        },
+        sdl.SDL_EVENT_MOUSE_MOTION => {
+            return .{ .PointerMove = .{
+                .x = sdl_ev.motion.x,
+                .y = sdl_ev.motion.y,
+            } };
+        },
+        sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => {
+            return .{ .PointerDown = .{
+                .x = sdl_ev.button.x,
+                .y = sdl_ev.button.y,
+                .button = sdl_ev.button.button,
+            } };
+        },
+        sdl.SDL_EVENT_MOUSE_BUTTON_UP => {
+            return .{ .PointerUp = .{
+                .x = sdl_ev.button.x,
+                .y = sdl_ev.button.y,
+                .button = sdl_ev.button.button,
+            } };
+        },
+        sdl.SDL_EVENT_FINGER_DOWN => {
+            const tf = sdl_ev.tfinger;
+            const px = tf.x * @as(f32, @floatFromInt(current_width));
+            const py = tf.y * @as(f32, @floatFromInt(current_height));
+            upsertTouchPoint(tf.touchID, tf.fingerID, px, py, tf.pressure);
+            return .{ .TouchDown = makeTouchData(tf) };
+        },
+        sdl.SDL_EVENT_FINGER_MOTION => {
+            const tf = sdl_ev.tfinger;
+            const px = tf.x * @as(f32, @floatFromInt(current_width));
+            const py = tf.y * @as(f32, @floatFromInt(current_height));
+            upsertTouchPoint(tf.touchID, tf.fingerID, px, py, tf.pressure);
+            return .{ .TouchMove = makeTouchData(tf) };
+        },
+        sdl.SDL_EVENT_FINGER_UP => {
+            const tf = sdl_ev.tfinger;
+            removeTouchPoint(tf.fingerID);
+            return .{ .TouchUp = makeTouchData(tf) };
+        },
+        sdl.SDL_EVENT_FINGER_CANCELED => {
+            const tf = sdl_ev.tfinger;
+            removeTouchPoint(tf.fingerID);
+            return .{ .TouchCancel = makeTouchData(tf) };
+        },
+        sdl.SDL_EVENT_TEXT_INPUT => {
+            if (sdl_ev.text.text) |c_str| {
+                const span = std.mem.span(c_str);
+                const n: u8 = @intCast(@min(span.len, 63));
+                var data = TextInputEventData{ .len = n };
+                @memcpy(data.buf[0..n], span[0..n]);
+                return .{ .TextInput = data };
+            }
+        },
+        sdl.SDL_EVENT_KEY_DOWN => {
+            return .{ .KeyDown = .{
+                .keycode = @intCast(sdl_ev.key.key),
+                .mod = @intCast(sdl_ev.key.mod),
+                .repeat = sdl_ev.key.repeat,
+            } };
+        },
+        sdl.SDL_EVENT_KEY_UP => {
+            return .{ .KeyUp = .{
+                .keycode = @intCast(sdl_ev.key.key),
+            } };
+        },
+        sdl.SDL_EVENT_WINDOW_FOCUS_GAINED => {
+            if (sdl.SDL_GetWindowFromID(sdl_ev.window.windowID)) |win| {
+                cached_window = win;
+                if (text_input_wanted) {
+                    _ = sdl.SDL_StartTextInput(win);
                 }
-            },
-            sdl.SDL_EVENT_KEY_DOWN => {
-                return .{ .KeyDown = .{
-                    .keycode = @intCast(sdl_ev.key.key),
-                    .mod = @intCast(sdl_ev.key.mod),
-                    .repeat = sdl_ev.key.repeat,
-                } };
-            },
-            sdl.SDL_EVENT_KEY_UP => {
-                return .{ .KeyUp = .{
-                    .keycode = @intCast(sdl_ev.key.key),
-                } };
-            },
-            sdl.SDL_EVENT_WINDOW_FOCUS_GAINED => {
-                if (sdl.SDL_GetWindowFromID(sdl_ev.window.windowID)) |win| {
-                    cached_window = win;
-                    if (text_input_wanted) {
-                        _ = sdl.SDL_StartTextInput(win);
-                    }
-                } else if (text_input_wanted) {
-                    startTextInput();
-                }
-            },
-            sdl.SDL_EVENT_MOUSE_WHEEL => {
-                var mx: f32 = 0;
-                var my: f32 = 0;
-                _ = sdl.SDL_GetMouseState(&mx, &my);
-                return .{ .MouseWheel = .{
-                    .x = mx,
-                    .y = my,
-                    .dx = sdl_ev.wheel.x,
-                    .dy = sdl_ev.wheel.y,
-                } };
-            },
-            else => {},
-        }
+            } else if (text_input_wanted) {
+                startTextInput();
+            }
+        },
+        sdl.SDL_EVENT_MOUSE_WHEEL => {
+            var mx: f32 = 0;
+            var my: f32 = 0;
+            _ = sdl.SDL_GetMouseState(&mx, &my);
+            return .{ .MouseWheel = .{
+                .x = mx,
+                .y = my,
+                .dx = sdl_ev.wheel.x,
+                .dy = sdl_ev.wheel.y,
+            } };
+        },
+        sdl.SDL_EVENT_USER => {}, // wake-up worker async; ditangani di tick/update
+        else => {},
     }
     return null;
+}
+
+/// Proses event pertama (bisa berasal dari SDL_WaitEventTimeout), lalu drain
+/// sisa antrian dengan PollEvent agar burst event tetap diproses dalam satu frame.
+fn nextEvent(first: ?sdl.SDL_Event) ?AppEvent {
+    if (first) |sdl_ev| {
+        if (translateEvent(sdl_ev)) |app_ev| return app_ev;
+    }
+
+    var sdl_ev: sdl.SDL_Event = undefined;
+    while (sdl.SDL_PollEvent(&sdl_ev)) {
+        if (translateEvent(sdl_ev)) |app_ev| return app_ev;
+    }
+    return null;
+}
+
+pub fn event() ?AppEvent {
+    return nextEvent(null);
 }
 
 pub fn getTouchCount() usize {
@@ -305,19 +323,30 @@ pub fn run(hooks: Hooks) !void {
     var last_counter = sdl.SDL_GetPerformanceCounter();
     const perf_freq: f64 = @floatFromInt(sdl.SDL_GetPerformanceFrequency());
 
+    // Ideal 60 FPS. Tanpa ini loop memanggil SDL_PollEvent secepat mungkin
+    // dan membakar CPU saat tidak ada input.
+    const wait_timeout_ms: i32 = 16;
+
     while (running) {
+        var first_sdl_ev: sdl.SDL_Event = undefined;
+        var first: ?sdl.SDL_Event = if (sdl.SDL_WaitEventTimeout(&first_sdl_ev, wait_timeout_ms))
+            first_sdl_ev
+        else
+            null;
+
+        while (nextEvent(first)) |ev| {
+            first = null;
+            if (hooks.on_event) |cb| cb(ev);
+            if (!running) break;
+        }
+        if (!running) break;
+
         const now_counter = sdl.SDL_GetPerformanceCounter();
         const delta_ticks: f64 = @floatFromInt(now_counter - last_counter);
         last_counter = now_counter;
 
         var dt_ms: f32 = @floatCast((delta_ticks * 1000.0) / perf_freq);
         if (dt_ms > 100.0) dt_ms = 100.0;
-
-        while (event()) |ev| {
-            if (hooks.on_event) |cb| cb(ev);
-            if (!running) break;
-        }
-        if (!running) break;
 
         if (hooks.on_update) |cb| cb(dt_ms);
 

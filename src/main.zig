@@ -1,15 +1,22 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const window = @import("platform/window.zig");
 const canvas = @import("graphics/canvas.zig");
 const style = @import("graphics/style.zig");
 const vm = @import("dsl/runtime.zig");
 const screen_manager = @import("ui/screen_manager.zig");
 const input_widget = @import("ui/widget/input_widget.zig");
+const widget_pool = @import("ui/widget/widget_pool.zig");
 
 pub const AppEvent = window.AppEvent;
 
 fn handleEvent(ev: AppEvent) void {
     const cx = vm.getContext() orelse return;
+
+    // Cakup juga handleGlobalPointerDown: blur Input memanggil callback JS.
+    widget_pool.beginDispatch();
+    defer widget_pool.endDispatch(cx);
+
     switch (ev) {
         .PointerDown => |p| input_widget.handleGlobalPointerDown(cx, p.x, p.y),
         .TouchDown => |t| input_widget.handleGlobalPointerDown(cx, t.x, t.y),
@@ -60,4 +67,22 @@ pub fn main() !void {
         .on_update = handleUpdate,
         .on_render = handleRender,
     });
+}
+
+// SDLActivity on Android loads libmain.so and calls this exported symbol.
+// On other platforms SDL's normal main() entry point remains unchanged.
+fn sdlMain(argc: c_int, argv: [*c][*:0]u8) callconv(.c) c_int {
+    _ = argc;
+    _ = argv;
+    main() catch |err| {
+        std.debug.print("Skena failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
+}
+
+comptime {
+    if (builtin.target.os.tag == .linux and builtin.target.abi.isAndroid()) {
+        @export(&sdlMain, .{ .name = "SDL_main" });
+    }
 }
