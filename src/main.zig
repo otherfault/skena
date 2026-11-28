@@ -4,11 +4,17 @@ const canvas = @import("graphics/canvas.zig");
 const style = @import("graphics/style.zig");
 const vm = @import("dsl/runtime.zig");
 const screen_manager = @import("ui/screen_manager.zig");
+const input_widget = @import("ui/widget/input_widget.zig");
 
 pub const AppEvent = window.AppEvent;
 
 fn handleEvent(ev: AppEvent) void {
     const cx = vm.getContext() orelse return;
+    switch (ev) {
+        .PointerDown => |p| input_widget.handleGlobalPointerDown(cx, p.x, p.y),
+        .TouchDown => |t| input_widget.handleGlobalPointerDown(cx, t.x, t.y),
+        else => {},
+    }
     screen_manager.handleEvent(cx, ev);
 }
 

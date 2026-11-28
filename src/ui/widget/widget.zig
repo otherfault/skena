@@ -10,6 +10,7 @@ const widget_pool = @import("widget_pool.zig");
 const List = @import("list_widget.zig").List;
 const Relative = @import("relative_widget.zig").Relative;
 const TextWidget = @import("text_widget.zig").TextWidget;
+const InputWidget = @import("input_widget.zig").InputWidget;
 
 pub const Rect = struct {
     x: f32 = 0,
@@ -203,6 +204,7 @@ pub const WidgetKind = union(enum) {
     list: List,
     relative: Relative,
     text: TextWidget,
+    input: InputWidget,
 };
 
 pub const RelativeAlign = enum {
@@ -305,6 +307,7 @@ pub const Widget = struct {
             .list => |*list| implWidgetBehavior(List, list),
             .relative => |*rel| implWidgetBehavior(Relative, rel),
             .text => |*txt| implWidgetBehavior(TextWidget, txt),
+            .input => |*inp| implWidgetBehavior(InputWidget, inp),
         };
     }
 
@@ -313,6 +316,8 @@ pub const Widget = struct {
         return switch (self.kind) {
             .list => |l| l.explicit_width,
             .relative => |r| r.explicit_width,
+            .text => |t| t.explicit_width,
+            .input => |i| i.explicit_width,
             else => false,
         };
     }
@@ -322,6 +327,8 @@ pub const Widget = struct {
         return switch (self.kind) {
             .list => |l| l.explicit_height,
             .relative => |r| r.explicit_height,
+            .text => |t| t.explicit_height,
+            .input => |i| i.explicit_height,
             else => false,
         };
     }

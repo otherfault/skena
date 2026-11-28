@@ -28,6 +28,15 @@ pub const TouchEventData = struct {
     touch_count: usize,
 };
 
+pub const TextInputEventData = struct {
+    buf: [64]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn slice(self: *const TextInputEventData) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 pub const AppEvent = union(enum) {
     Quit,
     Resize: struct { width: i32, height: i32 },
@@ -38,7 +47,8 @@ pub const AppEvent = union(enum) {
     TouchMove: TouchEventData,
     TouchUp: TouchEventData,
     TouchCancel: TouchEventData,
-    KeyDown: struct { keycode: i32, repeat: bool },
+    TextInput: TextInputEventData,
+    KeyDown: struct { keycode: i32, mod: u16 = 0, repeat: bool = false },
     KeyUp: struct { keycode: i32 },
     MouseWheel: struct {
         x: f32,
@@ -58,6 +68,9 @@ var active_backend: Backend = .GL;
 var running: bool = false;
 var current_width: i32 = 1024;
 var current_height: i32 = 640;
+
+var text_input_wanted: bool = false;
+var cached_window: ?*sdl.SDL_Window = null;
 
 var touch_points: [MAX_TOUCH_POINTS]TouchPoint = @splat(.{});
 var active_touch_count: usize = 0;
@@ -197,9 +210,19 @@ pub fn event() ?AppEvent {
                 removeTouchPoint(tf.fingerID);
                 return .{ .TouchCancel = makeTouchData(tf) };
             },
+            sdl.SDL_EVENT_TEXT_INPUT => {
+                if (sdl_ev.text.text) |c_str| {
+                    const span = std.mem.span(c_str);
+                    const n: u8 = @intCast(@min(span.len, 63));
+                    var data = TextInputEventData{ .len = n };
+                    @memcpy(data.buf[0..n], span[0..n]);
+                    return .{ .TextInput = data };
+                }
+            },
             sdl.SDL_EVENT_KEY_DOWN => {
                 return .{ .KeyDown = .{
                     .keycode = @intCast(sdl_ev.key.key),
+                    .mod = @intCast(sdl_ev.key.mod),
                     .repeat = sdl_ev.key.repeat,
                 } };
             },
@@ -207,6 +230,16 @@ pub fn event() ?AppEvent {
                 return .{ .KeyUp = .{
                     .keycode = @intCast(sdl_ev.key.key),
                 } };
+            },
+            sdl.SDL_EVENT_WINDOW_FOCUS_GAINED => {
+                if (sdl.SDL_GetWindowFromID(sdl_ev.window.windowID)) |win| {
+                    cached_window = win;
+                    if (text_input_wanted) {
+                        _ = sdl.SDL_StartTextInput(win);
+                    }
+                } else if (text_input_wanted) {
+                    startTextInput();
+                }
             },
             sdl.SDL_EVENT_MOUSE_WHEEL => {
                 var mx: f32 = 0;
@@ -244,6 +277,26 @@ pub fn present() void {
     switch (active_backend) {
         .GL => gl_window.swap(),
         .Vulkan => {},
+    }
+}
+
+pub fn startTextInput() void {
+    text_input_wanted = true;
+    if (sdl.SDL_GetKeyboardFocus()) |win| {
+        cached_window = win;
+        _ = sdl.SDL_StartTextInput(win);
+    } else if (cached_window) |win| {
+        _ = sdl.SDL_StartTextInput(win);
+    }
+}
+
+pub fn stopTextInput() void {
+    text_input_wanted = false;
+    if (sdl.SDL_GetKeyboardFocus()) |win| {
+        cached_window = win;
+        _ = sdl.SDL_StopTextInput(win);
+    } else if (cached_window) |win| {
+        _ = sdl.SDL_StopTextInput(win);
     }
 }
 
@@ -296,6 +349,8 @@ pub fn getHeight() i32 {
 
 pub fn destroy() void {
     running = false;
+    text_input_wanted = false;
+    cached_window = null;
     touch_points = @splat(.{});
     active_touch_count = 0;
     switch (active_backend) {
