@@ -3,6 +3,7 @@ const c = @import("skia");
 const style = @import("style.zig");
 const gl_canvas = @import("gl_canvas.zig");
 const vk_canvas = @import("vk_canvas.zig");
+const fileutils = @import("../fileutils.zig");
 
 pub const Backend = enum { GL, Vulkan };
 pub const SkiaImage = c.SkenaSkiaImage;
@@ -11,6 +12,7 @@ pub const TextBlob = *c.SkenaTextBlob;
 
 var active_backend: Backend = .GL;
 var font_generation: u32 = 1;
+var content_scale: f32 = 1.0;
 
 fn activeContext() ?*c.SkenaSkiaContext {
     return switch (active_backend) {
@@ -28,11 +30,24 @@ pub fn init(backend: Backend) !void {
     _ = initDefaultFont();
 }
 
+/// `width`/`height` adalah ukuran framebuffer physical (pixel), bukan unit layout.
 pub fn beginFrame(width: i32, height: i32) bool {
     return switch (active_backend) {
         .GL => gl_canvas.beginFrame(width, height),
         .Vulkan => vk_canvas.beginFrame(width, height),
     };
+}
+
+/// 1 unit layout = 1 logical/CSS px. Skia menggambar pada framebuffer physical
+/// dengan skala ini, sehingga ukuran fisik widget sama di desktop dan mobile.
+pub fn setContentScale(value: f32) void {
+    if (!(value > 0.0)) return;
+    content_scale = value;
+    gl_canvas.setContentScale(value);
+}
+
+pub fn getContentScale() f32 {
+    return content_scale;
 }
 
 pub fn endFrame() void {
@@ -139,12 +154,28 @@ pub fn loadDefaultFontFromMemory(bytes: []const u8) bool {
     return false;
 }
 
+fn loadBundledFont(path: [*:0]const u8) bool {
+    if (fileutils.loadFile(path)) |font_file| {
+        defer font_file.deinit();
+        return loadDefaultFontFromMemory(font_file.bytes());
+    } else |_| {}
+    return false;
+}
+
 pub fn initDefaultFont() bool {
     const ctx = activeContext() orelse return false;
     if (c.skia_load_system_fallback_font(ctx)) {
         font_generation +%= 1;
         return true;
     }
+
+    // Android tidak punya path font sistem yang dikenal Skia, dan aset APK
+    // bukan file filesystem biasa. Baca font bawaan lewat SDL lalu daftarkan
+    // dari memori supaya Text/Input tetap terlihat.
+    if (loadBundledFont("assets/fonts/Roboto.ttf")) return true;
+    // Di Android root aset APK tidak memakai prefix `assets/`.
+    if (loadBundledFont("fonts/Roboto.ttf")) return true;
+
     return false;
 }
 
@@ -190,9 +221,13 @@ pub fn drawImage(img: *SkiaImage, x: f32, y: f32, w: f32, h: f32, radius: f32) v
 
 // --- Offscreen Rendering ---
 
+/// `width`/`height` dalam unit logis; surface dibuat seukuran pixel framebuffer
+/// supaya teks/widget tidak blur saat digambar dengan content_scale > 1.
 pub fn createOffscreen(width: i32, height: i32) ?OffscreenSurface {
     const ctx = activeContext() orelse return null;
-    return c.skia_offscreen_create(ctx, width, height);
+    const physical_w: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(width)) * content_scale));
+    const physical_h: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(height)) * content_scale));
+    return c.skia_offscreen_create(ctx, @max(1, physical_w), @max(1, physical_h));
 }
 
 pub fn destroyOffscreen(surface: OffscreenSurface) void {

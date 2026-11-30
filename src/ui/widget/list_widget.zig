@@ -4,6 +4,7 @@ const style = @import("../../graphics/style.zig");
 const Canvas = @import("../../graphics/canvas.zig");
 const window = @import("../../platform/window.zig");
 const screen_manager = @import("../screen_manager.zig");
+const popup = @import("../text_selection_popup.zig");
 const widget_pool = @import("widget_pool.zig");
 const Rect = @import("widget.zig").Rect;
 const Widget = @import("widget.zig").Widget;
@@ -725,7 +726,12 @@ pub const List = struct {
         switch (ev) {
             .TouchDown => |t| {
                 const fid: u64 = @bitCast(t.finger_id);
-                if (self.scrollable and owner.contains(t.x, t.y) and !self.is_dragging and !self.is_dragging_scrollbar) {
+                // Jangan ambil alih geseran jika List sebenarnya tidak bisa
+                // scroll: kalau tidak, anak seperti Input multiline tidak
+                // pernah menerima TouchMove dan malah memicu long-press.
+                if (self.scrollable and self.maxScrollOffset() > 0.5 and
+                    owner.contains(t.x, t.y) and !self.is_dragging and !self.is_dragging_scrollbar)
+                {
                     if (self.tryBeginScrollbarDrag(owner, t.x, t.y, false, fid)) {
                         return true;
                     }
@@ -745,6 +751,15 @@ pub const List = struct {
             },
             .TouchMove => |t| {
                 const fid: u64 = @bitCast(t.finger_id);
+                // Anak yang sedang mengatur seleksi teks (atau handle/popup)
+                // lebih prioritas daripada scroll List.
+                if (popup.ownsTouch(fid)) {
+                    if (fid == self.active_finger_id and self.is_dragging) {
+                        self.is_dragging = false;
+                        self.drag_moved = false;
+                    }
+                    return self.dispatchToChildren(cx, ev);
+                }
                 if (self.is_dragging_scrollbar and !self.drag_pointer_mode and fid == self.active_finger_id) {
                     self.updateScrollbarDrag(owner, t.x, t.y);
                     return true;
@@ -757,9 +772,13 @@ pub const List = struct {
                     if (self.drag_moved) {
                         const delta = self.drag_last_pos - pos;
                         self.drag_last_pos = pos;
-                        self.recordDragVelocity(delta);
-                        _ = self.scrollBy(owner, delta);
-                        return true;
+                        // Jika List sudah di batas (atau tidak punya konten
+                        // lebih panjang), beri kesempatan child yang bisa
+                        // scroll, misalnya Input multiline.
+                        if (self.scrollBy(owner, delta)) {
+                            self.recordDragVelocity(delta);
+                            return true;
+                        }
                     }
                 }
                 if (self.dispatchToChildren(cx, ev)) {
@@ -771,6 +790,13 @@ pub const List = struct {
             },
             .TouchUp, .TouchCancel => |t| {
                 const fid: u64 = @bitCast(t.finger_id);
+                if (popup.ownsTouch(fid)) {
+                    if (fid == self.active_finger_id and self.is_dragging) {
+                        self.is_dragging = false;
+                        self.drag_moved = false;
+                    }
+                    return self.dispatchToChildren(cx, ev);
+                }
                 if (self.is_dragging_scrollbar and !self.drag_pointer_mode and fid == self.active_finger_id) {
                     self.is_dragging_scrollbar = false;
                     self.markScrollbarDamage(owner);

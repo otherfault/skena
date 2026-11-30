@@ -41,6 +41,25 @@
 #include "include/ports/SkFontMgr_empty.h"
 #endif
 
+#ifdef __ANDROID__
+// libskia.a di bundle SkenaCoreLibs dibangun dengan libc++ yang masih
+// mengekspor std::__ndk1::__hash_memory(). NDK r28c tidak punya simbol ini,
+// jadi kita sediakan implementasi lokal dengan nama yang persis sama.
+extern "C" size_t skena_ndk_hash_memory(const void* ptr, size_t len)
+    __asm__("_ZNSt6__ndk113__hash_memoryEPKvm");
+
+extern "C" size_t skena_ndk_hash_memory(const void* ptr, size_t len) {
+    const auto* bytes = static_cast<const unsigned char*>(ptr);
+    size_t hash = sizeof(size_t) == 8 ? 1469598103934665603ULL : 2166136261u;
+    const size_t prime = sizeof(size_t) == 8 ? 1099511628211ULL : 16777619u;
+    for (size_t i = 0; i < len; ++i) {
+        hash ^= bytes[i];
+        hash *= prime;
+    }
+    return hash;
+}
+#endif
+
 struct NamedTypefaceEntry {
     bool active = false;
     char name[64] = {0};
@@ -66,6 +85,7 @@ struct SkenaSkiaContext {
 
     int width = 0;
     int height = 0;
+    float content_scale = 1.0f;
 
     // Cache SkPaint agar tidak membuat ulang objek di setiap draw call
     SkPaint fill_paint;
@@ -105,6 +125,23 @@ struct SkenaTextBlob {
     sk_sp<SkTextBlob> blob;
     float width = 0.0f;
 };
+
+// Setiap canvas (utama/offscreen) selalu dimulai dari matriks identitas lalu
+// diskalakan. Semua koordinat widget tetap dalam unit logis/CSS px.
+static void apply_content_scale(SkenaSkiaContext* ctx, SkCanvas* canvas) {
+    if (!canvas || !ctx) return;
+    canvas->resetMatrix();
+    if (ctx->content_scale > 0.0f && std::fabs(ctx->content_scale - 1.0f) > 0.0001f) {
+        canvas->scale(ctx->content_scale, ctx->content_scale);
+    }
+}
+
+void skia_set_content_scale(SkenaSkiaContext* ctx, float scale) {
+    if (!ctx || !(scale > 0.0f)) return;
+    // Canvas utama tetap identitas (framebuffer sudah physical). Skala hanya
+    // dipakai surface offscreen dan saat meletakkannya kembali ke canvas utama.
+    ctx->content_scale = scale;
+}
 
 static inline SkCanvas* get_canvas(SkenaSkiaContext* ctx) {
     if (!ctx) return nullptr;
@@ -275,7 +312,12 @@ void skia_gl_end_frame(SkenaSkiaContext* ctx) {
 void skia_clear(SkenaSkiaContext* ctx, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     SkCanvas* canvas = get_canvas(ctx);
     if (!canvas) return;
+    // clear() mengisi seluruh device surface; matrix konten tidak boleh
+    // mengecilkan area clear saat content_scale > 1.
+    const SkMatrix saved = canvas->getTotalMatrix();
+    canvas->resetMatrix();
     canvas->clear(SkColorSetARGB(a, r, g, b));
+    canvas->setMatrix(saved);
 }
 
 void skia_clear_rect(SkenaSkiaContext* ctx, float x, float y, float w, float h) {
@@ -570,6 +612,7 @@ void skia_offscreen_destroy(SkenaOffscreen* off) {
 void skia_offscreen_begin(SkenaSkiaContext* ctx, SkenaOffscreen* off) {
     if (!ctx || !off || !off->surface) return;
     ctx->active_canvas = off->surface->getCanvas();
+    apply_content_scale(ctx, ctx->active_canvas);
 }
 
 void skia_offscreen_end(SkenaSkiaContext* ctx) {
@@ -580,7 +623,10 @@ void skia_offscreen_end(SkenaSkiaContext* ctx) {
 void skia_offscreen_draw(SkenaSkiaContext* ctx, SkenaOffscreen* off, float x, float y) {
     SkCanvas* canvas = get_canvas(ctx);
     if (!canvas || !off || !off->surface) return;
-    off->surface->draw(canvas, x, y);
+    // Offscreen beresolusi physical, canvas utama identitas: konversi posisi
+    // logis/CSS px ke pixel framebuffer sebelum menggambar.
+    const float s = ctx->content_scale > 0.0f ? ctx->content_scale : 1.0f;
+    off->surface->draw(canvas, x * s, y * s);
 }
 
 void skia_save_layer_alpha(SkenaSkiaContext* ctx, float x, float y, float w, float h, uint8_t alpha) {

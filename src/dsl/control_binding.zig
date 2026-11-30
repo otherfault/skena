@@ -8,7 +8,8 @@ const widget_mod = @import("../ui/widget/widget.zig");
 const Widget = widget_mod.Widget;
 const list_widget = @import("../ui/widget/list_widget.zig");
 const TextWidget = @import("../ui/widget/text_widget.zig").TextWidget;
-const InputWidget = @import("../ui/widget/input_widget.zig").InputWidget;
+const input_widget = @import("../ui/widget/input_widget.zig");
+const InputWidget = input_widget.InputWidget;
 const anim_binding = @import("animation_binding.zig");
 const Relative = @import("../ui/widget/relative_widget.zig").Relative;
 
@@ -1058,7 +1059,9 @@ fn jsTextSetText(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [
                 .text => |*txt| {
                     if (runtime.jsToCString(cx, argv[0])) |ptr| {
                         defer qjs.JS_FreeCString(cx, ptr);
+                        const before = txt.selectionKey();
                         txt.setText(std.mem.span(ptr));
+                        txt.emitSelectionIfChanged(cx, before);
                         if (txt.wrap and w.width > 0) {
                             const inner_w = @max(1.0, @as(f32, @floatFromInt(w.width)) - w.padding.horizontalTotal());
                             txt.syncLinesForWidth(inner_w);
@@ -1173,11 +1176,31 @@ fn jsTextSetSelectable(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, a
     if (getWidgetFromJs(cx, this_val)) |w| {
         if (w.kind == .text) {
             const enabled = if (argc >= 1) qjs.JS_ToBool(cx, argv[0]) > 0 else true;
+            const before = w.kind.text.selectionKey();
             w.kind.text.setSelectable(enabled);
+            w.kind.text.emitSelectionIfChanged(cx, before);
             w.markPaintDirty();
         }
     }
     return qjs.JS_DupValue(cx, this_val);
+}
+
+fn bindTextEvent(comptime field_name: []const u8) qjs.JSCFunction {
+    return struct {
+        fn call(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+            const cx = c orelse return runtime.JS_UNDEFINED;
+            if (argc >= 1 and qjs.JS_IsFunction(cx, argv[0])) {
+                if (getWidgetFromJs(cx, this_val)) |w| {
+                    if (w.kind == .text) {
+                        const slot = &@field(w.kind.text, field_name);
+                        if (slot.*) |old_fn| qjs.JS_FreeValue(cx, old_fn);
+                        slot.* = qjs.JS_DupValue(cx, argv[0]);
+                    }
+                }
+            }
+            return qjs.JS_DupValue(cx, this_val);
+        }
+    }.call;
 }
 
 // --- InputWidget Methods ---
@@ -1196,8 +1219,10 @@ fn jsInputValue(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*
     // Jika dipanggil dengan argumen: input.value("...") -> update & chainable
     if (runtime.jsToCString(cx, argv[0])) |ptr| {
         defer qjs.JS_FreeCString(cx, ptr);
+        const before = w.kind.input.selectionKey();
         w.kind.input.setValue(allocator, std.mem.span(ptr));
         w.kind.input.measureAndSyncOwner(w);
+        w.kind.input.emitSelectionIfChanged(cx, before);
         w.markPaintDirty();
     }
     return qjs.JS_DupValue(cx, this_val);
@@ -1348,6 +1373,69 @@ fn jsInputPassword(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv:
     return qjs.JS_DupValue(cx, this_val);
 }
 
+fn jsInputImeType(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    const cx = c orelse return runtime.JS_UNDEFINED;
+    if (argc >= 1 and argv[0].tag == qjs.JS_TAG_STRING) {
+        if (getWidgetFromJs(cx, this_val)) |w| {
+            if (w.kind == .input) {
+                if (qjs.JS_ToCStringLen2(cx, null, argv[0], false)) |ptr| {
+                    defer qjs.JS_FreeCString(cx, ptr);
+                    const name = std.mem.span(ptr);
+                    const kind: input_widget.ImeType = if (std.mem.eql(u8, name, "name"))
+                        .name
+                    else if (std.mem.eql(u8, name, "email"))
+                        .email
+                    else if (std.mem.eql(u8, name, "username"))
+                        .username
+                    else if (std.mem.eql(u8, name, "password"))
+                        .password
+                    else if (std.mem.eql(u8, name, "number") or std.mem.eql(u8, name, "numeric"))
+                        .number
+                    else
+                        .text;
+                    w.kind.input.setImeType(kind);
+                }
+            }
+        }
+    }
+    return qjs.JS_DupValue(cx, this_val);
+}
+
+fn jsInputImeCapitalize(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    const cx = c orelse return runtime.JS_UNDEFINED;
+    if (argc >= 1 and argv[0].tag == qjs.JS_TAG_STRING) {
+        if (getWidgetFromJs(cx, this_val)) |w| {
+            if (w.kind == .input) {
+                if (qjs.JS_ToCStringLen2(cx, null, argv[0], false)) |ptr| {
+                    defer qjs.JS_FreeCString(cx, ptr);
+                    const name = std.mem.span(ptr);
+                    const value: input_widget.ImeCapitalization = if (std.mem.eql(u8, name, "sentences"))
+                        .sentences
+                    else if (std.mem.eql(u8, name, "words"))
+                        .words
+                    else if (std.mem.eql(u8, name, "letters") or std.mem.eql(u8, name, "characters"))
+                        .letters
+                    else
+                        .none;
+                    w.kind.input.setImeCapitalization(value);
+                }
+            }
+        }
+    }
+    return qjs.JS_DupValue(cx, this_val);
+}
+
+fn jsInputAutocorrect(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    const cx = c orelse return runtime.JS_UNDEFINED;
+    if (getWidgetFromJs(cx, this_val)) |w| {
+        if (w.kind == .input) {
+            const enabled = if (argc >= 1) qjs.JS_ToBool(cx, argv[0]) > 0 else true;
+            w.kind.input.setImeAutocorrect(enabled);
+        }
+    }
+    return qjs.JS_DupValue(cx, this_val);
+}
+
 fn jsInputSetMultiline(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
     const cx = c orelse return runtime.JS_UNDEFINED;
     if (getWidgetFromJs(cx, this_val)) |w| {
@@ -1364,20 +1452,54 @@ fn jsInputSetMultiline(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, a
     return qjs.JS_DupValue(cx, this_val);
 }
 
-fn jsInputSetRows(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+fn inputLineCountArg(cx: *qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue) ?usize {
+    if (argc < 1) return null;
+    var value: i32 = 0;
+    if (qjs.JS_ToInt32(cx, &value, argv[0]) != 0 or value <= 0) return null;
+    return @intCast(value);
+}
+
+fn applyInputLineChange(w: *Widget) void {
+    if (!w.kind.input.explicit_height) {
+        w.height = w.kind.input.measureDefaultHeight(w);
+    }
+    w.markLayoutDirty();
+    w.markPaintDirty();
+}
+
+fn jsInputSetLines(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
     const cx = c orelse return runtime.JS_UNDEFINED;
-    if (argc >= 1) {
+    if (inputLineCountArg(cx, argc, argv)) |n| {
         if (getWidgetFromJs(cx, this_val)) |w| {
             if (w.kind == .input) {
-                var r: i32 = 3;
-                if (qjs.JS_ToInt32(cx, &r, argv[0]) == 0 and r > 0) {
-                    w.kind.input.setRows(@intCast(r));
-                    if (!w.kind.input.explicit_height) {
-                        w.height = w.kind.input.measureDefaultHeight(w);
-                    }
-                    w.markLayoutDirty();
-                    w.markPaintDirty();
-                }
+                w.kind.input.setLines(n);
+                applyInputLineChange(w);
+            }
+        }
+    }
+    return qjs.JS_DupValue(cx, this_val);
+}
+
+fn jsInputSetMinLines(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    const cx = c orelse return runtime.JS_UNDEFINED;
+    if (inputLineCountArg(cx, argc, argv)) |n| {
+        if (getWidgetFromJs(cx, this_val)) |w| {
+            if (w.kind == .input) {
+                w.kind.input.setMinLines(n);
+                applyInputLineChange(w);
+            }
+        }
+    }
+    return qjs.JS_DupValue(cx, this_val);
+}
+
+fn jsInputSetMaxLines(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    const cx = c orelse return runtime.JS_UNDEFINED;
+    if (inputLineCountArg(cx, argc, argv)) |n| {
+        if (getWidgetFromJs(cx, this_val)) |w| {
+            if (w.kind == .input) {
+                w.kind.input.setMaxLines(n);
+                applyInputLineChange(w);
             }
         }
     }
@@ -1407,7 +1529,11 @@ fn jsInputDisabled(c: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv:
         if (w.kind == .input) {
             const dis = if (argc >= 1) qjs.JS_ToBool(cx, argv[0]) > 0 else true;
             w.kind.input.disabled = dis;
-            if (dis) w.kind.input.blur(w, cx);
+            if (dis) {
+                const before = w.kind.input.selectionKey();
+                w.kind.input.blur(w, cx);
+                w.kind.input.emitSelectionIfChanged(cx, before);
+            }
             w.markPaintDirty();
         }
     }
@@ -1440,7 +1566,9 @@ fn jsInputBlur(c: ?*qjs.JSContext, this_val: qjs.JSValue, _: c_int, _: [*c]qjs.J
     const cx = c orelse return runtime.JS_UNDEFINED;
     if (getWidgetFromJs(cx, this_val)) |w| {
         if (w.kind == .input) {
+            const before = w.kind.input.selectionKey();
             w.kind.input.blur(w, cx);
+            w.kind.input.emitSelectionIfChanged(cx, before);
         }
     }
     return qjs.JS_DupValue(cx, this_val);
@@ -1502,10 +1630,17 @@ fn jsWidgetInput(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
     _ = qjs.JS_SetPropertyStr(cx, obj, "focusBorderColor", runtime.jsNewCFunction(cx, jsInputFocusBorderColor, "focusBorderColor", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "typeface", runtime.jsNewCFunction(cx, jsInputTypeface, "typeface", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "password", runtime.jsNewCFunction(cx, jsInputPassword, "password", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "imeType", runtime.jsNewCFunction(cx, jsInputImeType, "imeType", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "capitalize", runtime.jsNewCFunction(cx, jsInputImeCapitalize, "capitalize", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "autocorrect", runtime.jsNewCFunction(cx, jsInputAutocorrect, "autocorrect", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "multiline", runtime.jsNewCFunction(cx, jsInputSetMultiline, "multiline", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "setMultiline", runtime.jsNewCFunction(cx, jsInputSetMultiline, "setMultiline", 1));
-    _ = qjs.JS_SetPropertyStr(cx, obj, "rows", runtime.jsNewCFunction(cx, jsInputSetRows, "rows", 1));
-    _ = qjs.JS_SetPropertyStr(cx, obj, "setRows", runtime.jsNewCFunction(cx, jsInputSetRows, "setRows", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "lines", runtime.jsNewCFunction(cx, jsInputSetLines, "lines", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "setLines", runtime.jsNewCFunction(cx, jsInputSetLines, "setLines", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "minLines", runtime.jsNewCFunction(cx, jsInputSetMinLines, "minLines", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "setMinLines", runtime.jsNewCFunction(cx, jsInputSetMinLines, "setMinLines", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "maxLines", runtime.jsNewCFunction(cx, jsInputSetMaxLines, "maxLines", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "setMaxLines", runtime.jsNewCFunction(cx, jsInputSetMaxLines, "setMaxLines", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "maxLength", runtime.jsNewCFunction(cx, jsInputMaxLength, "maxLength", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "disabled", runtime.jsNewCFunction(cx, jsInputDisabled, "disabled", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "readOnly", runtime.jsNewCFunction(cx, jsInputReadOnly, "readOnly", 1));
@@ -1513,6 +1648,7 @@ fn jsWidgetInput(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
     _ = qjs.JS_SetPropertyStr(cx, obj, "blur", runtime.jsNewCFunction(cx, jsInputBlur, "blur", 0));
 
     _ = qjs.JS_SetPropertyStr(cx, obj, "onChange", runtime.jsNewCFunction(cx, bindInputEvent("on_change"), "onChange", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "onSelect", runtime.jsNewCFunction(cx, bindInputEvent("on_select"), "onSelect", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "onSubmit", runtime.jsNewCFunction(cx, bindInputEvent("on_submit"), "onSubmit", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "onFocus", runtime.jsNewCFunction(cx, bindInputEvent("on_focus"), "onFocus", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "onBlur", runtime.jsNewCFunction(cx, bindInputEvent("on_blur"), "onBlur", 1));
@@ -1639,6 +1775,7 @@ fn jsWidgetText(c: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.J
     _ = qjs.JS_SetPropertyStr(cx, obj, "setWrap", runtime.jsNewCFunction(cx, jsTextSetWrap, "setWrap", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "selectable", runtime.jsNewCFunction(cx, jsTextSetSelectable, "selectable", 1));
     _ = qjs.JS_SetPropertyStr(cx, obj, "setSelectable", runtime.jsNewCFunction(cx, jsTextSetSelectable, "setSelectable", 1));
+    _ = qjs.JS_SetPropertyStr(cx, obj, "onSelect", runtime.jsNewCFunction(cx, bindTextEvent("on_select"), "onSelect", 1));
     return obj;
 }
 

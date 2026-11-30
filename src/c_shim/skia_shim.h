@@ -19,6 +19,9 @@ SkenaSkiaContext* skia_gl_create(void);
 void skia_gl_destroy(SkenaSkiaContext* ctx);
 bool skia_gl_begin_frame(SkenaSkiaContext* ctx, int width, int height);
 void skia_gl_end_frame(SkenaSkiaContext* ctx);
+// Skala konten (CSS/logical px -> physical px). Dipakai ulang untuk canvas
+// utama maupun surface offscreen agar teks tetap tajam di layar berdensitas tinggi.
+void skia_set_content_scale(SkenaSkiaContext* ctx, float scale);
 
 // Operasi Gambar Dasar
 void skia_clear(SkenaSkiaContext* ctx, uint8_t r, uint8_t g, uint8_t b, uint8_t a);

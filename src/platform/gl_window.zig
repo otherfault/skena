@@ -1,14 +1,24 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sdl = @import("sdl3");
+const log = @import("../logger.zig");
 
 var window: ?*sdl.SDL_Window = null;
 var gl_context: sdl.SDL_GLContext = null;
 
 pub fn init(title: [*:0]const u8, width: i32, height: i32) !void {
-    // Konfigurasi atribut OpenGL & stencil 8-bit (wajib untuk clipping/path Skia)
-    _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_CORE);
+    // Konfigurasi atribut OpenGL & stencil 8-bit (wajib untuk clipping/path Skia).
+    if (builtin.target.os.tag == .linux and builtin.target.abi.isAndroid()) {
+        // Android menyediakan OpenGL ES 3.0, bukan desktop core profile.
+        // Meminta CORE profile membuat SDL_EGL_CreateSurface() gagal.
+        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_ES);
+    } else {
+        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_CORE);
+    }
     _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_DOUBLEBUFFER, 1);
     _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_STENCIL_SIZE, 8);
     _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_DEPTH_SIZE, 0);
@@ -19,7 +29,7 @@ pub fn init(title: [*:0]const u8, width: i32, height: i32) !void {
         sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
     window = sdl.SDL_CreateWindow(title, width, height, flags) orelse {
-        std.debug.print("[GLWindow] SDL_CreateWindow gagal: {s}\n", .{sdl.SDL_GetError()});
+        log.errParts("gl_window", .{ "SDL_CreateWindow gagal: ", sdl.SDL_GetError() });
         return error.WindowCreationFailed;
     };
     errdefer {
@@ -28,7 +38,7 @@ pub fn init(title: [*:0]const u8, width: i32, height: i32) !void {
     }
 
     gl_context = sdl.SDL_GL_CreateContext(window) orelse {
-        std.debug.print("[GLWindow] SDL_GL_CreateContext gagal: {s}\n", .{sdl.SDL_GetError()});
+        log.errParts("gl_window", .{ "SDL_GL_CreateContext gagal: ", sdl.SDL_GetError() });
         return error.GLContextCreationFailed;
     };
 

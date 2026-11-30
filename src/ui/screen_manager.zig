@@ -9,6 +9,7 @@ const control = @import("../dsl/control_binding.zig");
 const log = @import("../logger.zig");
 const animation = @import("animation.zig");
 const widget_pool = @import("widget/widget_pool.zig");
+const selection_popup = @import("text_selection_popup.zig");
 const Rect = @import("widget/widget.zig").Rect;
 const WidgetHandle = widget_pool.WidgetHandle;
 
@@ -1059,6 +1060,10 @@ pub fn handleEvent(cx: *qjs.JSContext, ev: window.AppEvent) void {
         else => requestRender(),
     }
 
+    // Popup seleksi berada di atas widget mana pun, jadi ia boleh memakan
+    // event lebih dulu. Kalau diketuk di luar popup, popup menyuruh lanjut.
+    if (selection_popup.handleEvent(cx, ev)) return;
+
     const idx = activeScreenIndex() orelse return;
     if (screens[idx].control_root) |root_h| {
         if (widget_pool.get(root_h)) |w| {
@@ -1101,6 +1106,7 @@ pub fn needsRender(win_w: i32, win_h: i32) bool {
     if (win_w <= 0 or win_h <= 0) return false;
     if (active_transition.active) return true;
     if (force_present_frames > 0) return true;
+    if (selection_popup.isActive()) return true;
 
     const idx = activeScreenIndex() orelse return false;
     const scr = &screens[idx];
@@ -1343,17 +1349,20 @@ fn drawOffscreenTransformed(
         return;
     }
 
-    const cx = win_w * 0.5;
-    const cy = win_h * 0.5;
+    // Canvas utama memakai pixel framebuffer; offscreen sudah physical-res.
+    // Ubah nilai logis/CSS px ke pixel sebelum transformasi transisi.
+    const s = canvas.getContentScale();
+    const cx = win_w * 0.5 * s;
+    const cy = win_h * 0.5 * s;
 
     if (tx.opacity < 0.999) {
         const alpha_u8: u8 = @intFromFloat(std.math.clamp(tx.opacity, 0.0, 1.0) * 255.0);
-        canvas.saveLayerAlpha(0, 0, win_w, win_h, alpha_u8);
+        canvas.saveLayerAlpha(0, 0, win_w * s, win_h * s, alpha_u8);
     } else {
         canvas.save();
     }
 
-    canvas.translate(cx + tx.tx, cy + tx.ty);
+    canvas.translate(cx + tx.tx * s, cy + tx.ty * s);
     if (@abs(tx.sx - 1.0) > 0.001 or @abs(tx.sy - 1.0) > 0.001) {
         canvas.scale(tx.sx, tx.sy);
     }
@@ -1364,6 +1373,9 @@ fn drawOffscreenTransformed(
 }
 
 pub fn renderActiveScreen(win_w: i32, win_h: i32) void {
+    // Popup digambar terakhir di canvas utama, di atas hasil compose offscreen.
+    defer selection_popup.draw();
+
     if (force_present_frames > 0) {
         force_present_frames -= 1;
     }
@@ -1401,6 +1413,19 @@ pub fn invalidateAllScreens() void {
             scr.layout_dirty = true;
             scr.damage_count = 0;
             scr.opaque_count = 0;
+        }
+    }
+    requestRender();
+}
+
+/// Dipanggil saat content scale berubah: offscreen perlu dibuat ulang dengan
+/// resolusi pixel baru meskipun ukuran logis window tidak berubah.
+pub fn invalidateOffscreenSizes() void {
+    for (&screens) |*scr| {
+        if (scr.offscreen != null) {
+            scr.offscreen_w = 0;
+            scr.offscreen_h = 0;
+            scr.full_redraw = true;
         }
     }
     requestRender();

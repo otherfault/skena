@@ -1,0 +1,18 @@
+{
+  "name": "skena",
+  "module": "scripts/index.js",
+  "type": "module",
+  "scripts": {
+    "sdk": "bun scripts/download-corelibs.js",
+    "sdk:android": "bun scripts/download-corelibs.js android",
+    "sdk:windows": "bun scripts/download-corelibs.js windows",
+    "sdk:linux": "bun scripts/download-corelibs.js linux",
+    "sdk:all": "bun scripts/download-corelibs.js all"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  }
+}

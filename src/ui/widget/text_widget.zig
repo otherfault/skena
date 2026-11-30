@@ -5,6 +5,8 @@ const style = @import("../../graphics/style.zig");
 const Canvas = @import("../../graphics/canvas.zig");
 const window = @import("../../platform/window.zig");
 const widget_pool = @import("widget_pool.zig");
+const runtime = @import("../../dsl/runtime.zig");
+const popup = @import("../text_selection_popup.zig");
 const widget_mod = @import("widget.zig");
 const Widget = widget_mod.Widget;
 const Rect = widget_mod.Rect;
@@ -37,6 +39,21 @@ pub const TextWidget = struct {
     selection_anchor: usize = 0,
     selection_caret: usize = 0,
 
+    // Seleksi via sentuhan (Android mematikan SDL touch->mouse events).
+    // TouchDown tidak langsung memilih: tunggu long-press. Kalau jari bergerak
+    // lebih dari slop sebelum waktunya, gesture diserahkan ke List.scrollable.
+    touch_active: bool = false,
+    touch_finger_id: u64 = 0,
+    touch_pending: bool = false,
+    touch_hold_ms: f32 = 0.0,
+    touch_start_x: f32 = 0.0,
+    touch_start_y: f32 = 0.0,
+    touch_last_x: f32 = 0.0,
+    touch_last_y: f32 = 0.0,
+    touch_claimed: bool = false,
+
+    on_select: ?qjs.JSValue = null,
+
     owner_handle: widget_pool.WidgetHandle = .{ .index = 0, .generation = 0 },
     cached_width: i32 = 0,
     cached_font_gen: u32 = 0,
@@ -56,6 +73,7 @@ pub const TextWidget = struct {
 
         self.selection_anchor = 0;
         self.selection_caret = 0;
+        if (popup.ownsContext(self)) popup.dismiss();
         self.lines_dirty = true;
     }
 
@@ -72,6 +90,8 @@ pub const TextWidget = struct {
             if (!enabled) {
                 self.is_focused = false;
                 self.is_selecting = false;
+                self.touch_active = false;
+                if (popup.ownsContext(self)) popup.dismiss();
                 self.selection_anchor = 0;
                 self.selection_caret = 0;
             }
@@ -119,6 +139,51 @@ pub const TextWidget = struct {
             .start = @min(self.selection_anchor, self.selection_caret),
             .end = @max(self.selection_anchor, self.selection_caret),
         };
+    }
+
+    pub const SelectionKey = struct {
+        start: usize = 0,
+        end: usize = 0,
+    };
+
+    pub fn selectionKey(self: *const TextWidget) SelectionKey {
+        const sel = self.selectionRange() orelse return .{};
+        return .{ .start = sel.start, .end = sel.end };
+    }
+
+    fn selectedSlice(self: *const TextWidget) []const u8 {
+        const sel = self.selectionRange() orelse return "";
+        if (sel.start >= self.text_buf.items.len or sel.end > self.text_buf.items.len or sel.start >= sel.end) return "";
+        return self.text_buf.items[sel.start..sel.end];
+    }
+
+    fn emitSelection(self: *TextWidget, cx: *qjs.JSContext) void {
+        const cb = self.on_select orelse return;
+        if (!qjs.JS_IsFunction(cx, cb)) return;
+
+        const cb_copy = qjs.JS_DupValue(cx, cb);
+        defer qjs.JS_FreeValue(cx, cb_copy);
+
+        const slice = self.selectedSlice();
+        const str_val = if (slice.len == 0)
+            qjs.JS_NewString(cx, "")
+        else
+            qjs.JS_NewStringLen(cx, slice.ptr, slice.len);
+        defer qjs.JS_FreeValue(cx, str_val);
+
+        var argv = [_]qjs.JSValue{str_val};
+        const res = qjs.JS_Call(cx, cb_copy, runtime.JS_UNDEFINED, 1, &argv);
+        if (res.tag == qjs.JS_TAG_EXCEPTION) {
+            runtime.handleException(cx, "<text-select-event>");
+        }
+        qjs.JS_FreeValue(cx, res);
+    }
+
+    pub fn emitSelectionIfChanged(self: *TextWidget, cx: ?*qjs.JSContext, before: SelectionKey) void {
+        const after = self.selectionKey();
+        if (before.start != after.start or before.end != after.end) {
+            if (cx) |c| self.emitSelection(c);
+        }
     }
 
     fn measureSliceWidth(self: *const TextWidget, start: usize, end: usize) f32 {
@@ -384,7 +449,7 @@ pub const TextWidget = struct {
         return ln.byte_end;
     }
 
-    fn copySelectionToClipboard(self: *const TextWidget) void {
+    pub fn copySelectionToClipboard(self: *const TextWidget) void {
         const sel = self.selectionRange() orelse return;
         const slice = self.text_buf.items[sel.start..sel.end];
         if (slice.len == 0) return;
@@ -396,9 +461,197 @@ pub const TextWidget = struct {
         _ = sdl.SDL_SetClipboardText(z_copy.ptr);
     }
 
-    pub fn handleEvent(self: *TextWidget, owner: *Widget, _: *qjs.JSContext, ev: window.AppEvent) bool {
+    fn selectionPointFor(self: *TextWidget, owner: *const Widget, index: usize) popup.Point {
+        const draw_x = owner.x + owner.padding.left + owner.transform.tx;
+        const draw_y = owner.y + owner.padding.top + owner.transform.ty;
+        const inner_w = @max(0.0, @as(f32, @floatFromInt(owner.width)) - owner.padding.horizontalTotal());
+        self.syncLinesForWidth(if (self.wrap and inner_w > 4.0) inner_w else 0.0);
+
+        const line_h = self.lineHeight();
+        const buf = self.text_buf.items;
+        var idx = std.math.clamp(index, 0, buf.len);
+        if (idx > 0 and idx < buf.len and (buf[idx] & 0b1100_0000) == 0b1000_0000) {
+            idx = prevUtf8Boundary(buf, idx);
+        }
+
+        var line_idx: usize = 0;
+        var x = draw_x;
+        for (self.lines.items, 0..) |ln, i| {
+            line_idx = i;
+            x = draw_x + self.measureSliceWidth(ln.byte_start, std.math.clamp(idx, ln.byte_start, ln.byte_end));
+            if (idx <= ln.byte_end) break;
+        }
+        return .{
+            .x = x,
+            .y = draw_y + @as(f32, @floatFromInt(line_idx + 1)) * line_h,
+        };
+    }
+
+    fn selectionHandlePoints(self: *TextWidget) ?popup.HandlePair {
+        const owner = widget_pool.get(self.owner_handle) orelse return null;
+        const sel = self.selectionRange() orelse return null;
+        return .{
+            .start = self.selectionPointFor(owner, sel.start),
+            .end = self.selectionPointFor(owner, sel.end),
+        };
+    }
+
+    fn handlePositions(ctx: ?*anyopaque) ?popup.HandlePair {
+        const self: *TextWidget = @ptrCast(@alignCast(ctx orelse return null));
+        return self.selectionHandlePoints();
+    }
+
+    fn handleMove(ctx: ?*anyopaque, cx: *qjs.JSContext, kind: popup.HandleKind, x: f32, y: f32) void {
+        const self: *TextWidget = @ptrCast(@alignCast(ctx orelse return));
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        const before = self.selectionKey();
+        defer self.emitSelectionIfChanged(cx, before);
+
+        const idx = self.hitTestPoint(owner, x, y);
+        switch (kind) {
+            .start => {
+                self.selection_anchor = @min(idx, self.selection_caret);
+            },
+            .end => {
+                self.selection_caret = @max(idx, self.selection_anchor);
+            },
+        }
+        owner.markPaintDirty();
+        self.repositionPopup(owner);
+    }
+
+    fn selectionAnchorPoint(self: *TextWidget, owner: *const Widget) popup.Point {
+        const sel = self.selectionRange() orelse return .{};
+        return self.selectionPointFor(owner, sel.end);
+    }
+
+    fn repositionPopup(self: *TextWidget, owner: *Widget) void {
+        if (!popup.isActive()) return;
+        const p = self.selectionAnchorPoint(owner);
+        popup.reposition(p.x, p.y, window.getWidth(), window.getHeight());
+    }
+
+    fn maybeShowSelectionPopup(self: *TextWidget, owner: *Widget) void {
+        if (!self.hasSelection()) {
+            popup.dismiss();
+            return;
+        }
+        const p = self.selectionAnchorPoint(owner);
+        popup.show(p.x, p.y, window.getWidth(), window.getHeight(), .{
+            .context = self,
+            .copy = popupCopy,
+            .select_all = popupSelectAll,
+            .editable = false,
+            .handle_callbacks = .{
+                .get_positions = handlePositions,
+                .move = handleMove,
+            },
+        });
+    }
+
+    fn popupCopy(ctx: ?*anyopaque, _: *qjs.JSContext) void {
+        const self: *const TextWidget = @ptrCast(@alignCast(ctx orelse return));
+        self.copySelectionToClipboard();
+        popup.dismiss();
+    }
+
+    fn popupSelectAll(ctx: ?*anyopaque, cx: *qjs.JSContext) void {
+        const self: *TextWidget = @ptrCast(@alignCast(ctx orelse return));
+        const before = self.selectionKey();
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        self.selectAll();
+        owner.markPaintDirty();
+        self.maybeShowSelectionPopup(owner);
+        self.emitSelectionIfChanged(cx, before);
+    }
+
+    fn selectAll(self: *TextWidget) void {
+        self.selection_anchor = 0;
+        self.selection_caret = self.text_buf.items.len;
+    }
+
+    pub fn update(self: *TextWidget, cx: *qjs.JSContext, dt_ms: f32) void {
+        if (!self.touch_pending) return;
+
+        const tp = window.getTouch(self.touch_finger_id) orelse {
+            self.cancelTouchPending();
+            return;
+        };
+        self.touch_last_x = tp.x;
+        self.touch_last_y = tp.y;
+
+        if (@abs(tp.x - self.touch_start_x) > TOUCH_SLOP_PX or
+            @abs(tp.y - self.touch_start_y) > TOUCH_SLOP_PX)
+        {
+            self.cancelTouchPending();
+            return;
+        }
+
+        self.touch_hold_ms += dt_ms;
+        if (self.touch_hold_ms < TOUCH_LONG_PRESS_MS) return;
+
+        self.touch_pending = false;
+        self.touch_active = true;
+        self.touch_claimed = true;
+        popup.claimTouch(self.touch_finger_id);
+
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        const before = self.selectionKey();
+        defer self.emitSelectionIfChanged(cx, before);
+
+        self.is_focused = true;
+        self.is_selecting = true;
+        const idx = self.hitTestPoint(owner, tp.x, tp.y);
+        self.selectWordAt(idx);
+        owner.markPaintDirty();
+        self.maybeShowSelectionPopup(owner);
+    }
+
+    fn cancelTouchPending(self: *TextWidget) void {
+        self.touch_pending = false;
+        self.touch_active = false;
+        if (self.touch_claimed) {
+            popup.releaseTouch(self.touch_finger_id);
+            self.touch_claimed = false;
+        }
+    }
+
+    fn selectWordAt(self: *TextWidget, index: usize) void {
+        const buf = self.text_buf.items;
+        if (buf.len == 0) {
+            self.selection_anchor = 0;
+            self.selection_caret = 0;
+            return;
+        }
+
+        var pos = std.math.clamp(index, 0, buf.len);
+        if (pos > 0 and pos < buf.len and (buf[pos] & 0b1100_0000) == 0b1000_0000) {
+            pos = prevUtf8Boundary(buf, pos);
+        }
+
+        var start = pos;
+        while (start > 0) {
+            const prev = prevUtf8Boundary(buf, start);
+            if (isWordSeparator(buf[prev])) break;
+            start = prev;
+        }
+        var end = pos;
+        while (end < buf.len) {
+            if (isWordSeparator(buf[end])) break;
+            end = nextUtf8Boundary(buf, end);
+        }
+        if (end == start) end = @min(buf.len, nextUtf8Boundary(buf, start));
+
+        self.selection_anchor = start;
+        self.selection_caret = end;
+    }
+
+    pub fn handleEvent(self: *TextWidget, owner: *Widget, cx: *qjs.JSContext, ev: window.AppEvent) bool {
         if (!self.selectable) return false;
         self.owner_handle = owner.handle;
+
+        const before_selection = self.selectionKey();
+        defer self.emitSelectionIfChanged(cx, before_selection);
 
         switch (ev) {
             .PointerDown => |p| {
@@ -413,6 +666,7 @@ pub const TextWidget = struct {
                 } else if (self.is_focused or self.hasSelection()) {
                     self.is_focused = false;
                     self.is_selecting = false;
+                    popup.dismiss();
                     self.selection_anchor = 0;
                     self.selection_caret = 0;
                     owner.markPaintDirty();
@@ -433,6 +687,81 @@ pub const TextWidget = struct {
             .PointerUp => {
                 if (self.is_selecting) {
                     self.is_selecting = false;
+                    self.maybeShowSelectionPopup(owner);
+                    return true;
+                }
+                return false;
+            },
+            .TouchDown => |t| {
+                if (owner.contains(t.x, t.y)) {
+                    self.cancelTouchPending();
+                    self.touch_pending = true;
+                    self.touch_active = false;
+                    self.touch_finger_id = t.finger_id;
+                    self.touch_hold_ms = 0.0;
+                    self.touch_start_x = t.x;
+                    self.touch_start_y = t.y;
+                    self.touch_last_x = t.x;
+                    self.touch_last_y = t.y;
+                    // Tidak langsung memilih. List.scrollable bebas memakai
+                    // gesture ini sampai long-press benar-benar terjadi.
+                    return true;
+                } else if (self.is_focused or self.hasSelection()) {
+                    self.cancelTouchPending();
+                    self.is_focused = false;
+                    self.is_selecting = false;
+                    popup.dismiss();
+                    self.selection_anchor = 0;
+                    self.selection_caret = 0;
+                    owner.markPaintDirty();
+                }
+                return false;
+            },
+            .TouchMove => |t| {
+                if (t.finger_id != self.touch_finger_id) return false;
+                if (self.touch_pending) {
+                    self.touch_last_x = t.x;
+                    self.touch_last_y = t.y;
+                    if (@abs(t.x - self.touch_start_x) > TOUCH_SLOP_PX or
+                        @abs(t.y - self.touch_start_y) > TOUCH_SLOP_PX)
+                    {
+                        self.cancelTouchPending();
+                    }
+                    return false;
+                }
+                if (self.touch_active and self.is_selecting) {
+                    const idx = self.hitTestPoint(owner, t.x, t.y);
+                    if (self.selection_caret != idx) {
+                        self.selection_caret = idx;
+                        owner.markPaintDirty();
+                        self.repositionPopup(owner);
+                    }
+                    return true;
+                }
+                return false;
+            },
+            .TouchUp, .TouchCancel => |t| {
+                if (t.finger_id != self.touch_finger_id) return false;
+                if (self.touch_pending) {
+                    self.cancelTouchPending();
+                    // Tap biasa membersihkan seleksi lama.
+                    if (self.hasSelection()) {
+                        self.selection_anchor = 0;
+                        self.selection_caret = 0;
+                        owner.markPaintDirty();
+                    }
+                    self.is_focused = false;
+                    popup.dismiss();
+                    return ev == .TouchUp;
+                }
+                if (self.touch_active and self.is_selecting) {
+                    self.touch_active = false;
+                    self.is_selecting = false;
+                    if (self.touch_claimed) {
+                        popup.releaseTouch(t.finger_id);
+                        self.touch_claimed = false;
+                    }
+                    self.maybeShowSelectionPopup(owner);
                     return true;
                 }
                 return false;
@@ -448,6 +777,7 @@ pub const TextWidget = struct {
                     self.selection_anchor = 0;
                     self.selection_caret = self.text_buf.items.len;
                     owner.markPaintDirty();
+                    self.maybeShowSelectionPopup(owner);
                     return true;
                 }
                 return false;
@@ -456,12 +786,33 @@ pub const TextWidget = struct {
         }
     }
 
-    pub fn deinit(self: *TextWidget) void {
-        const allocator = std.heap.page_allocator;
-        self.text_buf.deinit(allocator);
-        self.lines.deinit(allocator);
+    fn freeJsSlot(cx: ?*qjs.JSContext, slot: *?qjs.JSValue) void {
+        if (slot.*) |val| {
+            if (cx) |c| qjs.JS_FreeValue(c, val);
+            slot.* = null;
+        }
+    }
+
+    pub fn deinit(self: *TextWidget, allocator: std.mem.Allocator, cx: ?*qjs.JSContext) void {
+        _ = allocator;
+        if (popup.ownsContext(self)) popup.dismiss();
+        freeJsSlot(cx, &self.on_select);
+        const page_allocator = std.heap.page_allocator;
+        self.text_buf.deinit(page_allocator);
+        self.lines.deinit(page_allocator);
     }
 };
+
+const TOUCH_LONG_PRESS_MS: f32 = 350.0;
+const TOUCH_SLOP_PX: f32 = 10.0;
+
+fn isWordSeparator(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or
+        ch == '.' or ch == ',' or ch == ';' or ch == ':' or
+        ch == '!' or ch == '?' or ch == '(' or ch == ')' or
+        ch == '[' or ch == ']' or ch == '{' or ch == '}' or
+        ch == '/' or ch == '\\' or ch == '"' or ch == '\'';
+}
 
 fn prevUtf8Boundary(buf: []const u8, index: usize) usize {
     if (index == 0) return 0;

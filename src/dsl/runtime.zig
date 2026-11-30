@@ -1,6 +1,6 @@
 const std = @import("std");
 const qjs = @import("qjs");
-const sdl = @import("sdl3");
+const fileutils = @import("../fileutils.zig");
 const log = @import("../logger.zig");
 const error_tracker = @import("../error_tracker.zig");
 const js_value = @import("js_value.zig");
@@ -185,38 +185,23 @@ pub fn handleException(c: *qjs.JSContext, fallback_file: []const u8) void {
 
 // --- ES Module Loader (`import` & `export`) ---
 
-fn loadScriptBytes(path: [*:0]const u8, out_size: *usize) ?*anyopaque {
-    if (sdl.SDL_LoadFile(path, out_size)) |ptr| {
-        return ptr;
-    }
-
-    const slice = std.mem.span(path);
-    if (!std.mem.endsWith(u8, slice, ".js") and slice.len + 4 <= 512) {
-        var buf: [512]u8 = undefined;
-        @memcpy(buf[0..slice.len], slice);
-        @memcpy(buf[slice.len .. slice.len + 3], ".js");
-        buf[slice.len + 3] = 0;
-        const alt_path: [*:0]const u8 = buf[0 .. slice.len + 3 :0];
-        return sdl.SDL_LoadFile(alt_path, out_size);
-    }
-
-    return null;
+fn loadScriptBytes(path: [*:0]const u8) ?fileutils.LoadedFile {
+    return fileutils.loadScript(path) catch null;
 }
 
 fn esModuleLoader(c: ?*qjs.JSContext, module_name: [*c]const u8, _: ?*anyopaque) callconv(.c) ?*qjs.JSModuleDef {
     const cx = c orelse return null;
     const mod_path: [*:0]const u8 = @ptrCast(module_name);
 
-    var size: usize = 0;
-    const ptr = loadScriptBytes(mod_path, &size) orelse {
+    var file = loadScriptBytes(mod_path) orelse {
         _ = qjs.JS_ThrowReferenceError(cx, "Modul tidak ditemukan: %s", mod_path);
         return null;
     };
-    defer sdl.SDL_free(ptr);
+    defer file.deinit();
 
-    const raw_ptr: [*:0]const u8 = @ptrCast(ptr);
+    const raw_ptr = file.bytesZ().ptr;
     const flags = qjs.JS_EVAL_TYPE_MODULE | qjs.JS_EVAL_FLAG_COMPILE_ONLY;
-    const func_val = qjs.JS_Eval(cx, raw_ptr, size, mod_path, flags);
+    const func_val = qjs.JS_Eval(cx, raw_ptr, file.len, mod_path, flags);
     if (jsIsException(func_val)) {
         return null;
     }
@@ -283,15 +268,16 @@ pub fn evalFile(path: [*:0]const u8) void {
     const c = ctx orelse return;
     const path_slice = std.mem.span(path);
 
-    var size: usize = 0;
-    const ptr = loadScriptBytes(path, &size) orelse {
-        error_tracker.record(.script, path_slice, "File skrip tidak ditemukan");
+    var file = loadScriptBytes(path) orelse {
+        var msg_buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "File skrip tidak ditemukan: {s}", .{fileutils.lastError()}) catch "File skrip tidak ditemukan";
+        error_tracker.record(.script, path_slice, msg);
         return;
     };
-    defer sdl.SDL_free(ptr);
+    defer file.deinit();
 
-    const raw_ptr: [*:0]const u8 = @ptrCast(ptr);
-    const res = qjs.JS_Eval(c, raw_ptr, size, path, qjs.JS_EVAL_TYPE_MODULE);
+    const raw_ptr = file.bytesZ().ptr;
+    const res = qjs.JS_Eval(c, raw_ptr, file.len, path, qjs.JS_EVAL_TYPE_MODULE);
     defer qjs.JS_FreeValue(c, res);
 
     if (jsIsException(res)) {

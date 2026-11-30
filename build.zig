@@ -3,7 +3,7 @@ const std = @import("std");
 const Build = std.Build;
 const LazyPath = Build.LazyPath;
 
-const CORELIBS_BASE = "https://github.com/otherfault/SkenaCoreLibs/releases/latest/download/";
+const CORELIBS_BASE = "https://github.com/otherfault/SkenaCoreLibs/releases/download/latest/";
 const DEFAULT_ANDROID_API: u32 = 28; // Zig 0.17 std memakai preadv64/pwritev64 (API >= 24).
 
 const Platform = enum {
@@ -62,28 +62,44 @@ fn writeLibCConfig(
     return files.add(name, contents);
 }
 
-/// Paket prebuilt bisa diberikan lewat -Dcorelibs=<dir>. Kalau tidak, untuk
-/// Android/Windows bundle diunduh dari release SkenaCoreLibs "latest".
+/// Paket prebuilt bisa diberikan lewat -Dcorelibs=<dir>. Kalau tidak, build
+/// memakai corelibs/<platform> hasil `bun run sdk`. Jika belum ada, bundle
+/// diunduh dari release SkenaCoreLibs "latest" ke cache build.
+fn defaultCoreLibsDir(platform: Platform) []const u8 {
+    return switch (platform) {
+        .linux_x64 => "corelibs/linux",
+        .android_arm64 => "corelibs/android",
+        .windows_x64 => "corelibs/windows",
+    };
+}
+
+fn hasExtractedCoreLibs(b: *Build, root: []const u8) bool {
+    const include = std.fs.path.join(b.allocator, &.{ root, "include" }) catch return false;
+    const lib = std.fs.path.join(b.allocator, &.{ root, "lib" }) catch return false;
+    std.Io.Dir.cwd().access(b.graph.io, include, .{}) catch return false;
+    std.Io.Dir.cwd().access(b.graph.io, lib, .{}) catch return false;
+    return true;
+}
+
 fn acquireCoreLibs(b: *Build, platform: Platform) CoreLibs {
     if (b.option([]const u8, "corelibs", "Direktur SDK SkenaCoreLibs yang sudah diekstrak (berisi include/ dan lib/)")) |p| {
         const root = lazyAbs(b, expandHome(b, p));
         return .{ .root = root, .include = root.path(b, "include"), .lib = root.path(b, "lib") };
     }
 
-    if (platform == .linux_x64) {
-        // Kompatibilitas dengan build lama: pakai libs/ yang sudah ada di repo.
-        return .{
-            .root = b.path("libs"),
-            .include = b.path("libs/include"),
-            .lib = b.path("libs/lib/linux-x64"),
-        };
+    const local_root = defaultCoreLibsDir(platform);
+    if (hasExtractedCoreLibs(b, local_root)) {
+        const root = lazyAbs(b, local_root);
+        return .{ .root = root, .include = root.path(b, "include"), .lib = root.path(b, "lib") };
     }
 
     const asset = switch (platform) {
         .android_arm64 => "skena-sdk-android-arm64.zip",
         .windows_x64 => "skena-sdk-windows-x64.zip",
-        .linux_x64 => unreachable,
+        .linux_x64 => "skena-sdk-linux-x64.tar.gz",
     };
+    const is_zip = std.mem.endsWith(u8, asset, ".zip");
+    const host_is_windows = b.graph.host.result.os.tag == .windows;
     const url = std.fmt.allocPrint(b.allocator, "{s}{s}", .{ CORELIBS_BASE, asset }) catch @panic("OOM");
 
     const curl = b.addSystemCommand(&.{ "curl", "-fL", "--retry", "3", "--connect-timeout", "15", "-sS" });
@@ -91,12 +107,8 @@ fn acquireCoreLibs(b: *Build, platform: Platform) CoreLibs {
     const archive = curl.addOutputFileArg(asset);
     curl.addArg(url);
 
-    const extract = if (b.graph.host.result.os.tag == .windows)
-        b.addSystemCommand(&.{ "powershell", "-NoProfile", "-NonInteractive", "-Command", "Expand-Archive" })
-    else
-        b.addSystemCommand(&.{ "unzip", "-q" });
-
-    if (b.graph.host.result.os.tag == .windows) {
+    if (is_zip and host_is_windows) {
+        const extract = b.addSystemCommand(&.{ "powershell", "-NoProfile", "-NonInteractive", "-Command", "Expand-Archive" });
         extract.addArg("-Path");
         extract.addFileArg(archive);
         extract.addArg("-DestinationPath");
@@ -105,8 +117,19 @@ fn acquireCoreLibs(b: *Build, platform: Platform) CoreLibs {
         return .{ .root = root, .include = root.path(b, "include"), .lib = root.path(b, "lib") };
     }
 
-    extract.addFileArg(archive);
-    extract.addArg("-d");
+    const extract = if (is_zip)
+        b.addSystemCommand(&.{ "unzip", "-q" })
+    else
+        b.addSystemCommand(&.{"tar"});
+
+    if (is_zip) {
+        extract.addFileArg(archive);
+        extract.addArg("-d");
+    } else {
+        extract.addArg("-xzf");
+        extract.addFileArg(archive);
+        extract.addArg("-C");
+    }
     const root = extract.addOutputDirectoryArg2("skena-sdk", .{});
     return .{ .root = root, .include = root.path(b, "include"), .lib = root.path(b, "lib") };
 }
@@ -338,7 +361,7 @@ pub fn build(b: *Build) void {
 
     prana_mod.addLibraryPath(sdk.lib);
 
-    const android_lib_name = b.option([]const u8, "android-lib-name", "Nama library Android tanpa prefix lib/ekstensi .so (default: main)") orelse "main";
+    const android_lib_name = b.option([]const u8, "android-lib-name", "Nama library Android tanpa prefix lib/ekstensi .so (default: skena)") orelse "skena";
     var artifact: *Build.Step.Compile = undefined;
 
     // Cross-compile tidak boleh memakai pkg-config host (mis. freetype2 -> -lfreetype
@@ -390,6 +413,13 @@ pub fn build(b: *Build) void {
             prana_mod.linkSystemLibrary("qjs", link_opts);
             prana_mod.linkSystemLibrary("freetype2", link_opts);
             prana_mod.linkSystemLibrary("GLESv3", link_opts);
+            // SDL/Skia memanggil eglGetCurrentDisplay(); tanpa NEEDED libEGL.so
+            // Android linker gagal saat dlopen("libskena.so").
+            prana_mod.linkSystemLibrary("EGL", link_opts);
+            // Skia juga memakai entry point GLES1/OES (glColor4f,
+            // glBindFramebufferOES, ...), dan SDL audio memakaiSL_IID_*.
+            prana_mod.linkSystemLibrary("GLESv1_CM", link_opts);
+            prana_mod.linkSystemLibrary("OpenSLES", link_opts);
             prana_mod.linkSystemLibrary("vulkan", link_opts);
             prana_mod.linkSystemLibrary("android", link_opts);
             prana_mod.linkSystemLibrary("log", link_opts);
@@ -485,7 +515,7 @@ pub fn build(b: *Build) void {
     if (platform == .linux_x64) {
         run_step.dependOn(&run_cmd.step);
     } else {
-        const fail = b.addFail("Target ini tidak bisa dijalankan dari host. Install libmain.so (Android) atau .exe (Windows) di perangkat target.");
+        const fail = b.addFail("Target ini tidak bisa dijalankan dari host. Install libskena.so (Android) atau .exe (Windows) di perangkat target.");
         run_step.dependOn(&fail.step);
     }
 }

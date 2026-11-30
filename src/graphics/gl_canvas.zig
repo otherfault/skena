@@ -18,6 +18,11 @@ pub fn beginFrame(width: i32, height: i32) bool {
     return c.skia_gl_begin_frame(ctx, width, height);
 }
 
+/// Skala logical/CSS px ke pixel framebuffer. Dipanggil sebelum widget digambar.
+pub fn setContentScale(scale: f32) void {
+    if (skia_ctx) |ctx| c.skia_set_content_scale(ctx, scale);
+}
+
 pub fn endFrame() void {
     if (skia_ctx) |ctx| {
         c.skia_gl_end_frame(ctx);

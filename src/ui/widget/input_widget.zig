@@ -7,8 +7,25 @@ const window = @import("../../platform/window.zig");
 const runtime = @import("../../dsl/runtime.zig");
 const widget_pool = @import("widget_pool.zig");
 const widget_mod = @import("widget.zig");
+const popup = @import("../text_selection_popup.zig");
 const Widget = widget_mod.Widget;
 const Rect = widget_mod.Rect;
+
+pub const ImeType = enum {
+    text,
+    name,
+    email,
+    username,
+    password,
+    number,
+};
+
+pub const ImeCapitalization = enum {
+    none,
+    sentences,
+    words,
+    letters,
+};
 
 /// Menyimpan handle widget Input yang sedang aktif fokus secara global
 var focused_input_handle: ?widget_pool.WidgetHandle = null;
@@ -55,7 +72,9 @@ pub fn handleGlobalPointerDown(cx: ?*qjs.JSContext, x: f32, y: f32) void {
     };
     if (!w.visible or !w.contains(x, y)) {
         if (w.kind == .input) {
+            const before = w.kind.input.selectionKey();
             w.kind.input.blur(w, cx);
+            w.kind.input.emitSelectionIfChanged(cx, before);
         }
     }
 }
@@ -89,8 +108,15 @@ pub const InputWidget = struct {
     explicit_width: bool = false,
     explicit_height: bool = false,
     is_multiline: bool = false,
-    rows: usize = 3,
+    // Jumlah baris tampilan. `.lines(n)` menyamakan keduanya (setara `rows`
+    // lama). Bila berbeda, tinggi Input mengikuti jumlah baris aktif di
+    // dalam rentang ini, lalu bergulir setelah mencapai `max_lines`.
+    min_lines: usize = 3,
+    max_lines: usize = 3,
     is_password: bool = false,
+    ime_type: ImeType = .text,
+    ime_capitalization: ImeCapitalization = .none,
+    ime_autocorrect: bool = true,
     disabled: bool = false,
     read_only: bool = false,
     max_length: ?usize = null,
@@ -116,9 +142,17 @@ pub const InputWidget = struct {
     touch_start_scroll_x: f32 = 0.0,
     touch_start_scroll_y: f32 = 0.0,
     touch_hold_ms: f32 = 0.0,
+    touch_claimed: bool = false,
 
     blink_timer_ms: f32 = 0.0,
     caret_visible: bool = true,
+
+    // Preedit/composition dari IME. Belum masuk buffer sampai SDL mengirim
+    // SDL_TEXTINPUT final, tetapi ditampilkan bergaris bawah di caret.
+    composition_buf: [256]u8 = @splat(0),
+    composition_len: usize = 0,
+    composition_start: i32 = 0,
+    composition_length: i32 = 0,
 
     // Cache layout baris & placeholder
     lines_dirty: bool = true,
@@ -140,6 +174,7 @@ pub const InputWidget = struct {
     // QuickJS Callbacks
     on_change: ?qjs.JSValue = null,
     on_submit: ?qjs.JSValue = null,
+    on_select: ?qjs.JSValue = null,
     on_focus: ?qjs.JSValue = null,
     on_blur: ?qjs.JSValue = null,
 
@@ -186,7 +221,53 @@ pub const InputWidget = struct {
         };
     }
 
+    pub const SelectionKey = struct {
+        start: usize = 0,
+        end: usize = 0,
+    };
+
+    pub fn selectionKey(self: *const InputWidget) SelectionKey {
+        const sel = self.selectionRange() orelse return .{};
+        return .{ .start = sel.start, .end = sel.end };
+    }
+
+    fn selectedSlice(self: *const InputWidget) []const u8 {
+        const sel = self.selectionRange() orelse return "";
+        if (sel.start >= self.buffer.items.len or sel.end > self.buffer.items.len or sel.start >= sel.end) return "";
+        return self.buffer.items[sel.start..sel.end];
+    }
+
+    fn emitSelection(self: *InputWidget, cx: *qjs.JSContext) void {
+        const cb = self.on_select orelse return;
+        if (!qjs.JS_IsFunction(cx, cb)) return;
+
+        const cb_copy = qjs.JS_DupValue(cx, cb);
+        defer qjs.JS_FreeValue(cx, cb_copy);
+
+        const slice = self.selectedSlice();
+        const str_val = if (slice.len == 0)
+            qjs.JS_NewString(cx, "")
+        else
+            qjs.JS_NewStringLen(cx, slice.ptr, slice.len);
+        defer qjs.JS_FreeValue(cx, str_val);
+
+        var argv = [_]qjs.JSValue{str_val};
+        const res = qjs.JS_Call(cx, cb_copy, runtime.JS_UNDEFINED, 1, &argv);
+        if (res.tag == qjs.JS_TAG_EXCEPTION) {
+            runtime.handleException(cx, "<input-select-event>");
+        }
+        qjs.JS_FreeValue(cx, res);
+    }
+
+    pub fn emitSelectionIfChanged(self: *InputWidget, cx: ?*qjs.JSContext, before: SelectionKey) void {
+        const after = self.selectionKey();
+        if (before.start != after.start or before.end != after.end) {
+            if (cx) |c| self.emitSelection(c);
+        }
+    }
+
     pub fn clearSelection(self: *InputWidget) void {
+        if (self.hasSelection() and popup.ownsContext(self)) popup.dismiss();
         self.selection_anchor = null;
     }
 
@@ -207,8 +288,25 @@ pub const InputWidget = struct {
         }
     }
 
-    pub fn setRows(self: *InputWidget, row_count: usize) void {
-        self.rows = @max(1, row_count);
+    /// Set jumlah baris tampilan tetap. Ini pengganti `rows` lama.
+    pub fn setLines(self: *InputWidget, line_count: usize) void {
+        const n = @max(1, line_count);
+        self.min_lines = n;
+        self.max_lines = n;
+    }
+
+    /// Batas bawah tinggi Input (dalam baris). Melebihi batas atas akan
+    /// menaikkan `max_lines` supaya rentang tetap valid.
+    pub fn setMinLines(self: *InputWidget, line_count: usize) void {
+        self.min_lines = @max(1, line_count);
+        if (self.max_lines < self.min_lines) self.max_lines = self.min_lines;
+    }
+
+    /// Batas atas tinggi Input (dalam baris). Di bawah batas bawah akan
+    /// menurunkan `min_lines` supaya rentang tetap valid.
+    pub fn setMaxLines(self: *InputWidget, line_count: usize) void {
+        self.max_lines = @max(1, line_count);
+        if (self.min_lines > self.max_lines) self.min_lines = self.max_lines;
     }
 
     pub fn setValue(self: *InputWidget, allocator: std.mem.Allocator, text: []const u8) void {
@@ -220,7 +318,13 @@ pub const InputWidget = struct {
         self.buffer.appendSlice(allocator, slice) catch return;
         self.ensureNullTerminated(allocator);
 
-        self.caret_index = self.buffer.items.len;
+        // Nilai awal dari JS harus ditampilkan dari awal teks. Kalau caret
+        // diletakkan di akhir, ensureCaretVisible() saat layout pertama akan
+        // langsung menggulir Input multiline ke bawah dan pengguna merasa
+        // geser ke atas "tidak bisa scroll".
+        self.caret_index = 0;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
         self.clearSelection();
         self.preferred_caret_x = null;
         self.lines_dirty = true;
@@ -270,19 +374,56 @@ pub const InputWidget = struct {
             if (enabled) {
                 self.is_multiline = false;
                 self.scroll_y = 0.0;
+                self.ime_type = .password;
+            } else if (self.ime_type == .password) {
+                self.ime_type = .text;
             }
             self.lines_dirty = true;
         }
+    }
+
+    pub fn setImeType(self: *InputWidget, kind: ImeType) void {
+        self.ime_type = kind;
+        self.is_password = (kind == .password);
+        if (self.is_password) {
+            self.is_multiline = false;
+            self.scroll_y = 0.0;
+            self.lines_dirty = true;
+        }
+        if (self.is_focused) self.startIme();
+    }
+
+    pub fn setImeCapitalization(self: *InputWidget, value: ImeCapitalization) void {
+        self.ime_capitalization = value;
+        if (self.is_focused) self.startIme();
+    }
+
+    pub fn setImeAutocorrect(self: *InputWidget, enabled: bool) void {
+        self.ime_autocorrect = enabled;
+        if (self.is_focused) self.startIme();
     }
 
     pub fn lineHeight(self: *const InputWidget) f32 {
         return @ceil(self.font_size * 1.3);
     }
 
-    pub fn measureDefaultHeight(self: *const InputWidget, owner: *const Widget) i32 {
+    fn wrapWidthFor(self: *const InputWidget, owner: *const Widget) f32 {
+        _ = self;
+        var right_edge = owner.x + @as(f32, @floatFromInt(owner.width));
+        if (owner.has_prev_bounds and !owner.prev_clip.isEmpty()) {
+            right_edge = @min(right_edge, owner.prev_clip.x + owner.prev_clip.w);
+        }
+        return @max(0.0, right_edge - owner.x - owner.padding.left - owner.padding.right);
+    }
+
+    pub fn measureDefaultHeight(self: *InputWidget, owner: *Widget) i32 {
         const line_h = self.lineHeight();
-        const visible_rows: f32 = if (self.is_multiline) @floatFromInt(@max(1, self.rows)) else 1.0;
-        const total = line_h * visible_rows + owner.padding.verticalTotal();
+        var visible_lines: usize = 1;
+        if (self.is_multiline) {
+            self.syncLinesWithWidth(self.wrapWidthFor(owner));
+            visible_lines = @max(self.min_lines, @min(self.lines.items.len, self.max_lines));
+        }
+        const total = line_h * @as(f32, @floatFromInt(visible_lines)) + owner.padding.verticalTotal();
         return @intFromFloat(@ceil(@max(line_h, total)));
     }
 
@@ -336,8 +477,10 @@ pub const InputWidget = struct {
 
     pub fn focus(self: *InputWidget, owner: *Widget, cx: ?*qjs.JSContext) void {
         if (self.disabled) return;
+        self.owner_handle = owner.handle;
+        self.owner_screen_idx = owner.owner_screen_idx;
         if (self.is_focused) {
-            window.startTextInput();
+            self.startIme();
             return;
         }
 
@@ -375,7 +518,8 @@ pub const InputWidget = struct {
         self.resetBlink();
 
         if (next_focus) {
-            window.startTextInput();
+            self.clearComposition();
+            self.startIme();
         } else if (focused_input_handle == null) {
             window.stopTextInput();
         }
@@ -410,22 +554,40 @@ pub const InputWidget = struct {
     }
 
     pub fn update(self: *InputWidget, cx: *qjs.JSContext, dt_ms: f32) void {
-        // Deteksi long-press sentuhan untuk mulai seleksi kata via touch
+        // Deteksi long-press sentuhan untuk mulai seleksi kata via touch.
+        // Geseran kecil membatalkan long-press: jari yang sedang menggeser
+        // (untuk scroll) tidak boleh berubah jadi seleksi teks.
         if (self.touch_active and !self.touch_dragging and !self.touch_selecting and !self.disabled) {
-            self.touch_hold_ms += dt_ms;
-            if (self.touch_hold_ms >= TOUCH_LONG_PRESS_MS) {
-                if (widget_pool.get(self.owner_handle)) |owner| {
-                    self.focus(owner, cx);
-                    const idx = self.hitTestPoint(owner, self.touch_last_x, self.touch_last_y);
-                    self.selectWordAt(idx);
-                    self.touch_selecting = true;
-                    self.resetBlink();
-                    owner.markPaintDirty();
+            if (window.getTouch(self.touch_finger_id)) |tp| {
+                if (@abs(tp.x - self.touch_start_x) > TOUCH_SLOP_PX or
+                    @abs(tp.y - self.touch_start_y) > TOUCH_SLOP_PX)
+                {
+                    self.touch_dragging = true;
+                }
+            }
+            if (!self.touch_dragging) {
+                self.touch_hold_ms += dt_ms;
+                if (self.touch_hold_ms >= TOUCH_LONG_PRESS_MS) {
+                    if (widget_pool.get(self.owner_handle)) |owner| {
+                        const before = self.selectionKey();
+                        self.focus(owner, cx);
+                        const idx = self.hitTestPoint(owner, self.touch_last_x, self.touch_last_y);
+                        self.selectWordAt(idx);
+                        self.touch_selecting = true;
+                        self.touch_claimed = true;
+                        popup.claimTouch(self.touch_finger_id);
+                        self.resetBlink();
+                        owner.markPaintDirty();
+                        self.maybeShowSelectionPopup(owner);
+                        self.emitSelectionIfChanged(cx, before);
+                    }
                 }
             }
         }
 
         if (!self.is_focused or self.disabled or self.read_only) return;
+
+        self.syncImeArea();
 
         self.blink_timer_ms += dt_ms;
         if (self.blink_timer_ms >= CARET_BLINK_INTERVAL_MS) {
@@ -448,8 +610,12 @@ pub const InputWidget = struct {
     }
 
     fn syncLines(self: *InputWidget) void {
-        const cur_gen = Canvas.getFontGeneration();
         const wrap_w = if (self.is_multiline and self.content_w > 4.0) self.content_w else 0.0;
+        self.syncLinesWithWidth(wrap_w);
+    }
+
+    fn syncLinesWithWidth(self: *InputWidget, wrap_w: f32) void {
+        const cur_gen = Canvas.getFontGeneration();
         if (!self.lines_dirty and
             self.cached_lines_font_gen == cur_gen and
             @abs(self.last_wrap_width - wrap_w) < 0.5)
@@ -597,6 +763,85 @@ pub const InputWidget = struct {
         return .{ .line_idx = last_idx, .line = list[last_idx] };
     }
 
+    fn imeKind(self: *const InputWidget) c_int {
+        return switch (self.ime_type) {
+            .text => sdl.SDL_TEXTINPUT_TYPE_TEXT,
+            .name => sdl.SDL_TEXTINPUT_TYPE_TEXT_NAME,
+            .email => sdl.SDL_TEXTINPUT_TYPE_TEXT_EMAIL,
+            .username => sdl.SDL_TEXTINPUT_TYPE_TEXT_USERNAME,
+            .password => if (self.is_password)
+                sdl.SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN
+            else
+                sdl.SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE,
+            .number => sdl.SDL_TEXTINPUT_TYPE_NUMBER,
+        };
+    }
+
+    fn imeCapitalization(self: *const InputWidget) c_int {
+        return switch (self.ime_capitalization) {
+            .none => sdl.SDL_CAPITALIZE_NONE,
+            .sentences => sdl.SDL_CAPITALIZE_SENTENCES,
+            .words => sdl.SDL_CAPITALIZE_WORDS,
+            .letters => sdl.SDL_CAPITALIZE_LETTERS,
+        };
+    }
+
+    fn imeConfig(self: *InputWidget, owner: *const Widget) window.TextInputConfig {
+        self.syncContentViewport(owner);
+        self.syncLines();
+
+        const line_h = self.lineHeight();
+        const base_y = if (self.is_multiline)
+            self.content_y - self.scroll_y
+        else
+            self.content_y + @max(0.0, (self.content_h - line_h) * 0.5);
+        const draw_x = self.content_x - self.scroll_x;
+        const loc = self.locateCaretLine(self.caret_index);
+        const caret_x = draw_x + self.measureSliceWidth(loc.line.byte_start, self.caret_index);
+
+        return .{
+            .kind = self.imeKind(),
+            .capitalization = self.imeCapitalization(),
+            .autocorrect = self.ime_autocorrect,
+            .multiline = self.is_multiline,
+            .x = caret_x - 2.0,
+            .y = base_y + @as(f32, @floatFromInt(loc.line_idx)) * line_h + 1.0,
+            .w = @max(8.0, self.font_size * 0.75),
+            .h = @max(2.0, line_h - 2.0),
+            .cursor_x = 2.0,
+        };
+    }
+
+    fn startIme(self: *InputWidget) void {
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        window.startTextInput(self.imeConfig(owner));
+    }
+
+    fn syncImeArea(self: *InputWidget) void {
+        if (!self.is_focused or self.disabled or self.read_only) return;
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        window.setTextInputArea(self.imeConfig(owner));
+    }
+
+    fn setComposition(self: *InputWidget, text: []const u8, start: i32, length: i32) void {
+        const n = @min(text.len, self.composition_buf.len - 1);
+        @memcpy(self.composition_buf[0..n], text[0..n]);
+        self.composition_buf[n] = 0;
+        self.composition_len = n;
+        self.composition_start = start;
+        self.composition_length = length;
+    }
+
+    fn clearComposition(self: *InputWidget) void {
+        self.composition_len = 0;
+        self.composition_start = 0;
+        self.composition_length = 0;
+    }
+
+    fn compositionSlice(self: *const InputWidget) [:0]const u8 {
+        return self.composition_buf[0..self.composition_len :0];
+    }
+
     fn syncPlaceholderBlob(self: *InputWidget) void {
         const cur_gen = Canvas.getFontGeneration();
         if (!self.placeholder_blob_dirty and self.cached_placeholder_font_gen == cur_gen) return;
@@ -688,6 +933,9 @@ pub const InputWidget = struct {
             }
         } else {
             const sel_opt = self.selectionRange();
+            const comp_active = self.is_focused and self.composition_len > 0;
+            const comp_line = if (comp_active) self.locateCaretLine(self.caret_index).line_idx else 0;
+
             for (self.lines.items, 0..) |ln, i| {
                 const line_top = base_y + @as(f32, @floatFromInt(i)) * line_h;
                 if (line_top + line_h < self.content_y or line_top > self.content_y + self.content_h) {
@@ -711,13 +959,47 @@ pub const InputWidget = struct {
                     }
                 }
 
-                self.drawBufferRange(ln.byte_start, ln.byte_end, draw_x, line_top + self.font_size);
+                if (comp_active and comp_line == i) {
+                    const split = std.math.clamp(self.caret_index, ln.byte_start, ln.byte_end);
+                    const before_w = self.measureSliceWidth(ln.byte_start, split);
+                    const comp_x = draw_x + before_w;
+                    self.drawBufferRange(ln.byte_start, split, draw_x, line_top + self.font_size);
+
+                    var comp_w: f32 = 0.0;
+                    if (self.is_password) {
+                        const cp = countUtf8Codepoints(self.compositionSlice());
+                        comp_w = @as(f32, @floatFromInt(cp)) * self.font_size * 0.6;
+                    } else {
+                        comp_w = Canvas.measureText(self.compositionSlice(), self.getTypefaceZ(), self.font_size);
+                        Canvas.drawText(
+                            self.compositionSlice(),
+                            self.getTypefaceZ(),
+                            comp_x,
+                            line_top + self.font_size,
+                            self.font_size,
+                            style.Color.fromHex(0xFDE68A),
+                        );
+                    }
+                    Canvas.drawRect(comp_x, line_top + line_h - 2.0, @max(2.0, comp_w), 2.0, .{
+                        .fill_color = self.caret_color,
+                    });
+                    self.drawBufferRange(split, ln.byte_end, comp_x + comp_w, line_top + self.font_size);
+                } else {
+                    self.drawBufferRange(ln.byte_start, ln.byte_end, draw_x, line_top + self.font_size);
+                }
             }
         }
 
         if (self.is_focused and !self.disabled and !self.read_only and self.caret_visible) {
             const loc = self.locateCaretLine(self.caret_index);
-            const caret_offset_x = self.measureSliceWidth(loc.line.byte_start, self.caret_index);
+            var caret_offset_x = self.measureSliceWidth(loc.line.byte_start, self.caret_index);
+            if (self.composition_len > 0) {
+                const comp_w = if (self.is_password)
+                    @as(f32, @floatFromInt(countUtf8Codepoints(self.compositionSlice()))) * self.font_size * 0.6
+                else
+                    Canvas.measureText(self.compositionSlice(), self.getTypefaceZ(), self.font_size);
+                caret_offset_x += comp_w;
+            }
             const cx_pos = draw_x + caret_offset_x;
             const line_top = base_y + @as(f32, @floatFromInt(loc.line_idx)) * line_h;
             const caret_h = if (self.is_multiline)
@@ -736,6 +1018,9 @@ pub const InputWidget = struct {
     }
 
     pub fn handleEvent(self: *InputWidget, owner: *Widget, cx: *qjs.JSContext, ev: window.AppEvent) bool {
+        const before_selection = self.selectionKey();
+        defer self.emitSelectionIfChanged(cx, before_selection);
+
         switch (ev) {
             .PointerDown => |p| {
                 if (owner.contains(p.x, p.y)) {
@@ -781,6 +1066,8 @@ pub const InputWidget = struct {
                     self.is_pointer_selecting = false;
                     if (!self.hasSelection()) {
                         self.clearSelection();
+                    } else {
+                        self.maybeShowSelectionPopup(owner);
                     }
                     return true;
                 }
@@ -818,6 +1105,7 @@ pub const InputWidget = struct {
                             self.resetBlink();
                             self.ensureCaretVisible();
                             owner.markPaintDirty();
+                            self.repositionPopup(owner);
                         }
                         return true;
                     }
@@ -845,6 +1133,7 @@ pub const InputWidget = struct {
                             self.scroll_x = std.math.clamp(self.touch_start_scroll_x - delta_x, 0.0, self.maxScrollX());
                         }
                         owner.markPaintDirty();
+                        self.repositionPopup(owner);
                         return true;
                     }
                 }
@@ -857,6 +1146,10 @@ pub const InputWidget = struct {
                     self.touch_active = false;
                     self.touch_dragging = false;
                     self.touch_selecting = false;
+                    if (self.touch_claimed) {
+                        popup.releaseTouch(t.finger_id);
+                        self.touch_claimed = false;
+                    }
 
                     if (!was_dragging and !was_selecting and owner.contains(t.x, t.y) and !self.disabled) {
                         self.focus(owner, cx);
@@ -866,6 +1159,8 @@ pub const InputWidget = struct {
                         self.resetBlink();
                         self.ensureCaretVisible();
                         owner.markPaintDirty();
+                    } else if (self.hasSelection()) {
+                        self.maybeShowSelectionPopup(owner);
                     }
                     return true;
                 }
@@ -884,8 +1179,21 @@ pub const InputWidget = struct {
                 }
                 return false;
             },
+            .TextEditing => |edit_ev| {
+                if (!self.is_focused or self.disabled or self.read_only) return false;
+                if (edit_ev.len == 0 or edit_ev.slice().len == 0) {
+                    self.clearComposition();
+                } else {
+                    self.setComposition(edit_ev.slice(), edit_ev.start, edit_ev.length);
+                    self.clearSelection();
+                }
+                owner.markPaintDirty();
+                return true;
+            },
             .TextInput => |txt_ev| {
                 if (!self.is_focused or self.disabled or self.read_only) return false;
+                self.clearComposition();
+                window.clearComposition();
                 const incoming = txt_ev.slice();
                 if (incoming.len > 0) {
                     self.insertText(owner, cx, incoming);
@@ -894,13 +1202,15 @@ pub const InputWidget = struct {
             },
             .KeyDown => |key_ev| {
                 if (!self.is_focused or self.disabled) return false;
-                return self.handleKeyDown(owner, cx, key_ev.keycode, key_ev.mod);
+                const handled = self.handleKeyDown(owner, cx, key_ev.keycode, key_ev.mod);
+                if (handled) self.maybeShowSelectionPopup(owner);
+                return handled;
             },
             else => return false,
         }
     }
 
-    fn copySelectionToClipboard(self: *const InputWidget) void {
+    pub fn copySelectionToClipboard(self: *const InputWidget) void {
         if (self.is_password or self.buffer.items.len == 0) return;
 
         const slice = if (self.selectionRange()) |sel|
@@ -914,6 +1224,150 @@ pub const InputWidget = struct {
         defer allocator.free(z_copy);
         @memcpy(z_copy, slice);
         _ = sdl.SDL_SetClipboardText(z_copy.ptr);
+    }
+
+    fn selectionPointFor(self: *InputWidget, owner: *const Widget, index: usize) popup.Point {
+        self.syncContentViewport(owner);
+        self.syncLines();
+
+        const line_h = self.lineHeight();
+        const base_y = if (self.is_multiline)
+            self.content_y - self.scroll_y
+        else
+            self.content_y + @max(0.0, (self.content_h - line_h) * 0.5);
+        const draw_x = self.content_x - self.scroll_x;
+
+        const buf = self.buffer.items;
+        var idx = std.math.clamp(index, 0, buf.len);
+        if (idx > 0 and idx < buf.len and (buf[idx] & 0b1100_0000) == 0b1000_0000) {
+            idx = prevUtf8Boundary(buf, idx);
+        }
+
+        var line_idx: usize = 0;
+        var x = draw_x;
+        for (self.lines.items, 0..) |ln, i| {
+            line_idx = i;
+            x = draw_x + self.measureSliceWidth(ln.byte_start, std.math.clamp(idx, ln.byte_start, ln.byte_end));
+            if (idx <= ln.byte_end) break;
+        }
+        return .{
+            .x = x,
+            .y = base_y + @as(f32, @floatFromInt(line_idx + 1)) * line_h,
+        };
+    }
+
+    fn selectionHandlePoints(self: *InputWidget) ?popup.HandlePair {
+        const owner = widget_pool.get(self.owner_handle) orelse return null;
+        const sel = self.selectionRange() orelse return null;
+        return .{
+            .start = self.selectionPointFor(owner, sel.start),
+            .end = self.selectionPointFor(owner, sel.end),
+        };
+    }
+
+    fn handlePositions(ctx: ?*anyopaque) ?popup.HandlePair {
+        const self: *InputWidget = @ptrCast(@alignCast(ctx orelse return null));
+        return self.selectionHandlePoints();
+    }
+
+    fn handleMove(ctx: ?*anyopaque, cx: *qjs.JSContext, kind: popup.HandleKind, x: f32, y: f32) void {
+        const self: *InputWidget = @ptrCast(@alignCast(ctx orelse return));
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        const before = self.selectionKey();
+        defer self.emitSelectionIfChanged(cx, before);
+
+        const idx = self.hitTestPoint(owner, x, y);
+        switch (kind) {
+            .start => {
+                self.selection_anchor = @min(idx, self.caret_index);
+            },
+            .end => {
+                const anchor = self.selection_anchor orelse self.caret_index;
+                self.caret_index = @max(idx, anchor);
+            },
+        }
+        self.preferred_caret_x = null;
+        self.resetBlink();
+        self.ensureCaretVisible();
+        owner.markPaintDirty();
+        self.repositionPopup(owner);
+    }
+
+    fn selectionAnchorPoint(self: *InputWidget, owner: *const Widget) popup.Point {
+        const sel = self.selectionRange() orelse return .{};
+        return self.selectionPointFor(owner, sel.end);
+    }
+
+    fn repositionPopup(self: *InputWidget, owner: *Widget) void {
+        if (!popup.isActive()) return;
+        const p = self.selectionAnchorPoint(owner);
+        popup.reposition(p.x, p.y, window.getWidth(), window.getHeight());
+    }
+
+    fn maybeShowSelectionPopup(self: *InputWidget, owner: *Widget) void {
+        if (!self.hasSelection()) {
+            popup.dismiss();
+            return;
+        }
+        const p = self.selectionAnchorPoint(owner);
+        popup.show(p.x, p.y, window.getWidth(), window.getHeight(), .{
+            .context = self,
+            .copy = popupCopy,
+            .cut = if (self.read_only or self.disabled) null else popupCut,
+            .paste = if (self.read_only or self.disabled) null else popupPaste,
+            .select_all = popupSelectAll,
+            .editable = !self.read_only and !self.disabled,
+            .handle_callbacks = .{
+                .get_positions = handlePositions,
+                .move = handleMove,
+            },
+        });
+    }
+
+    fn popupCopy(ctx: ?*anyopaque, _: *qjs.JSContext) void {
+        const self: *InputWidget = @ptrCast(@alignCast(ctx orelse return));
+        self.copySelectionToClipboard();
+        popup.dismiss();
+    }
+
+    fn popupCut(ctx: ?*anyopaque, cx: *qjs.JSContext) void {
+        const self: *InputWidget = @ptrCast(@alignCast(ctx orelse return));
+        const before = self.selectionKey();
+        self.copySelectionToClipboard();
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        if (!self.read_only and self.deleteSelectedRange()) {
+            self.resetBlink();
+            self.ensureCaretVisible();
+            self.markTextChanged(owner);
+            self.emitValue(cx, self.on_change);
+        }
+        self.emitSelectionIfChanged(cx, before);
+        popup.dismiss();
+    }
+
+    fn popupPaste(ctx: ?*anyopaque, cx: *qjs.JSContext) void {
+        const self: *InputWidget = @ptrCast(@alignCast(ctx orelse return));
+        if (self.read_only or !sdl.SDL_HasClipboardText()) return;
+        const before = self.selectionKey();
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        if (sdl.SDL_GetClipboardText()) |clip_ptr| {
+            defer sdl.SDL_free(clip_ptr);
+            self.insertText(owner, cx, std.mem.span(clip_ptr));
+        }
+        self.emitSelectionIfChanged(cx, before);
+        popup.dismiss();
+    }
+
+    fn popupSelectAll(ctx: ?*anyopaque, cx: *qjs.JSContext) void {
+        const self: *InputWidget = @ptrCast(@alignCast(ctx orelse return));
+        const before = self.selectionKey();
+        const owner = widget_pool.get(self.owner_handle) orelse return;
+        self.selectAll();
+        self.resetBlink();
+        self.ensureCaretVisible();
+        owner.markPaintDirty();
+        self.maybeShowSelectionPopup(owner);
+        self.emitSelectionIfChanged(cx, before);
     }
 
     fn deleteSelectedRange(self: *InputWidget) bool {
@@ -946,7 +1400,7 @@ pub const InputWidget = struct {
                 if (!self.read_only and self.deleteSelectedRange()) {
                     self.resetBlink();
                     self.ensureCaretVisible();
-                    owner.markPaintDirty();
+                    self.markTextChanged(owner);
                     self.emitValue(cx, self.on_change);
                 }
                 return true;
@@ -1095,7 +1549,7 @@ pub const InputWidget = struct {
                 if (self.deleteSelectedRange()) {
                     self.resetBlink();
                     self.ensureCaretVisible();
-                    owner.markPaintDirty();
+                    self.markTextChanged(owner);
                     self.emitValue(cx, self.on_change);
                 } else if (self.caret_index > 0) {
                     const prev = prevUtf8Boundary(self.buffer.items, self.caret_index);
@@ -1105,7 +1559,7 @@ pub const InputWidget = struct {
                     self.lines_dirty = true;
                     self.resetBlink();
                     self.ensureCaretVisible();
-                    owner.markPaintDirty();
+                    self.markTextChanged(owner);
                     self.emitValue(cx, self.on_change);
                 }
             }
@@ -1117,7 +1571,7 @@ pub const InputWidget = struct {
                 if (self.deleteSelectedRange()) {
                     self.resetBlink();
                     self.ensureCaretVisible();
-                    owner.markPaintDirty();
+                    self.markTextChanged(owner);
                     self.emitValue(cx, self.on_change);
                 } else if (self.caret_index < self.buffer.items.len) {
                     const next = nextUtf8Boundary(self.buffer.items, self.caret_index);
@@ -1126,7 +1580,7 @@ pub const InputWidget = struct {
                     self.lines_dirty = true;
                     self.resetBlink();
                     self.ensureCaretVisible();
-                    owner.markPaintDirty();
+                    self.markTextChanged(owner);
                     self.emitValue(cx, self.on_change);
                 }
             }
@@ -1187,7 +1641,7 @@ pub const InputWidget = struct {
             if (had_sel) {
                 self.resetBlink();
                 self.ensureCaretVisible();
-                owner.markPaintDirty();
+                self.markTextChanged(owner);
                 self.emitValue(cx, self.on_change);
             }
             return;
@@ -1209,8 +1663,17 @@ pub const InputWidget = struct {
         self.lines_dirty = true;
         self.resetBlink();
         self.ensureCaretVisible();
-        owner.markPaintDirty();
+        self.markTextChanged(owner);
         self.emitValue(cx, self.on_change);
+    }
+
+    /// Tandai perubahan teks. Layout hanya perlu diukur ulang ketika rentang
+    /// min/max berbeda, karena jumlah baris aktif bisa mengubah tinggi widget.
+    fn markTextChanged(self: *InputWidget, owner: *Widget) void {
+        owner.markPaintDirty();
+        if (self.is_multiline and self.min_lines < self.max_lines) {
+            owner.markLayoutDirty();
+        }
     }
 
     fn deleteRange(self: *InputWidget, start: usize, end: usize) void {
@@ -1411,6 +1874,7 @@ pub const InputWidget = struct {
     }
 
     pub fn deinit(self: *InputWidget, allocator: std.mem.Allocator, cx: ?*qjs.JSContext) void {
+        if (popup.ownsContext(self)) popup.dismiss();
         if (focused_input_handle) |fh| {
             if (fh.index == self.owner_handle.index and fh.generation == self.owner_handle.generation) {
                 focused_input_handle = null;
@@ -1425,6 +1889,7 @@ pub const InputWidget = struct {
 
         freeJsSlot(cx, &self.on_change);
         freeJsSlot(cx, &self.on_submit);
+        freeJsSlot(cx, &self.on_select);
         freeJsSlot(cx, &self.on_focus);
         freeJsSlot(cx, &self.on_blur);
 
