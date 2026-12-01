@@ -96,7 +96,7 @@ fn acquireCoreLibs(b: *Build, platform: Platform) CoreLibs {
     const asset = switch (platform) {
         .android_arm64 => "skena-sdk-android-arm64.zip",
         .windows_x64 => "skena-sdk-windows-x64.zip",
-        .linux_x64 => "skena-sdk-linux-x64.tar.gz",
+        .linux_x64 => "skena-sdk-linux-x64-baseline.tar.gz",
     };
     const is_zip = std.mem.endsWith(u8, asset, ".zip");
     const host_is_windows = b.graph.host.result.os.tag == .windows;
@@ -376,6 +376,9 @@ pub fn build(b: *Build) void {
 
     switch (platform) {
         .linux_x64 => {
+            // Varian Linux baseline tidak membutuhkan AVX2/BMI2, jadi aman
+            // untuk CPU x86-64 lama. Profile GL compatibility dipakai agar
+            // Skia tidak memakai glGetStringi yang hanya ada di core profile.
             prana_mod.linkSystemLibrary("SDL3", link_opts);
             prana_mod.linkSystemLibrary("skia", link_opts);
             prana_mod.linkSystemLibrary("qjs", link_opts);

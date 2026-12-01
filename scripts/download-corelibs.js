@@ -5,10 +5,12 @@ import { dirname, join, resolve } from "node:path";
 const RELEASE_API =
   "https://api.github.com/repos/otherfault/SkenaCoreLibs/releases/tags/latest";
 
+// Linux memakai varian baseline agar tetap jalan di CPU x86-64 lama yang
+// tidak punya AVX2/BMI2 (mis. Intel i3-3217U).
 const PLATFORMS = {
   android: "skena-sdk-android-arm64.zip",
   windows: "skena-sdk-windows-x64.zip",
-  linux: "skena-sdk-linux-x64.tar.gz",
+  linux: "skena-sdk-linux-x64-baseline.tar.gz",
   wasm: "skena-sdk-wasm.zip",
 };
 
@@ -278,6 +280,10 @@ async function main() {
         release: tag,
         extracted_at: new Date().toISOString(),
       });
+    }
+
+    if (target === "linux") {
+      console.log("  arsip Linux baseline: aman untuk CPU tanpa AVX2/BMI2");
     }
 
     console.log(`  siap: ${dest}`);

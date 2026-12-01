@@ -15,6 +15,13 @@ Secara default memakai SDK hasil `bun run sdk` di `corelibs/linux`
 (`include/`, `lib/`, `modules/`, `third_party/`). Jika belum ada, `zig build`
 akan mengunduh bundle Linux dari release `latest` ke cache build.
 
+Arsip Linux resmi (`skena-sdk-linux-x64-baseline.tar.gz`) dibangun untuk
+x86-64 baseline, jadi aman dipakai di CPU tanpa AVX2/BMI2 (mis. Intel
+i3-3217U yang hanya punya AVX). `bun run sdk` memverifikasi SHA-256 dari
+release sebelum mengekstrak, dan tidak ada patch instruksi biner. Jendela
+Linux tetap memakai OpenGL compatibility profile supaya Skia tidak memakai
+`glGetStringi` yang hanya ada di core profile.
+
 ## File I/O
 
 Semua akses file melewati `src/fileutils.zig` berbasis SDL
