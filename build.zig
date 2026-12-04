@@ -215,7 +215,35 @@ const WindowsSdk = struct {
     include_shared: []const u8,
     lib_ucrt: []const u8,
     lib_um: []const u8,
+    // MSVC CRT/STL (vcruntime.h, libcmt.lib, ...). Bukan bagian dari Windows
+    // SDK; di Linux biasanya berasal dari xwin atau salinan Visual Studio.
+    include_crt: ?[]const u8 = null,
+    lib_crt: ?[]const u8 = null,
 };
+
+fn dirExists(b: *Build, path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(b.graph.io, path, .{}) catch return false;
+    dir.close(b.graph.io);
+    return true;
+}
+
+/// xwin memakai nama arsitektur LLVM (`x86_64`), Visual Studio memakai `x64`.
+fn findMsvcLibDir(b: *Build, root: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "x64", "x86_64" }) |arch| {
+        const path = std.fs.path.join(b.allocator, &.{ root, "lib", arch }) catch return null;
+        if (dirExists(b, path)) return path;
+    }
+    return null;
+}
+
+/// SDK library root bisa `Lib/<versi>/{ucrt,um}/x64` atau `.../x86_64`.
+fn findSdkArchDir(b: *Build, root: []const u8, component: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "x64", "x86_64" }) |arch| {
+        const path = std.fs.path.join(b.allocator, &.{ root, component, arch }) catch return null;
+        if (dirExists(b, path)) return path;
+    }
+    return null;
+}
 
 fn findWindowsVersion(b: *Build, sdk_root: []const u8) ?[]const u8 {
     if (b.option([]const u8, "windows-sdk-version", "Versi Windows SDK, mis. 10.0.26100.0")) |v| return v;
@@ -254,14 +282,52 @@ fn requireWindowsSdk(b: *Build) ?WindowsSdk {
     const include_root = std.fs.path.join(b.allocator, &.{ sdk_root.?, "Include", version }) catch @panic("OOM");
     const lib_root = std.fs.path.join(b.allocator, &.{ sdk_root.?, "Lib", version }) catch @panic("OOM");
 
+    var crt_root: ?[]const u8 = b.option([]const u8, "msvc-crt", "Root MSVC CRT (berisi include/ dan lib/x64), mis. hasil xwin crt/");
+    if (crt_root == null) crt_root = envOption(b, "MSVC_CRT_DIR");
+    var include_crt: ?[]const u8 = null;
+    var lib_crt: ?[]const u8 = null;
+    if (crt_root) |root| {
+        const inc = std.fs.path.join(b.allocator, &.{ root, "include" }) catch @panic("OOM");
+        if (!dirExists(b, inc)) {
+            const fail = b.addFail("MSVC CRT tidak valid: direktori include/ tidak ditemukan.");
+            b.getInstallStep().dependOn(&fail.step);
+            return null;
+        }
+        include_crt = inc;
+        lib_crt = findMsvcLibDir(b, root) orelse {
+            const fail = b.addFail("MSVC CRT tidak valid: lib/x64 atau lib/x86_64 tidak ditemukan.");
+            b.getInstallStep().dependOn(&fail.step);
+            return null;
+        };
+    }
+
+    var lib_ucrt: []const u8 = undefined;
+    var lib_um: []const u8 = undefined;
+    if (findSdkArchDir(b, lib_root, "ucrt")) |p| {
+        lib_ucrt = p;
+    } else {
+        const fail = b.addFail("Windows SDK tidak valid: Lib/<versi>/ucrt/x64 tidak ditemukan.");
+        b.getInstallStep().dependOn(&fail.step);
+        return null;
+    }
+    if (findSdkArchDir(b, lib_root, "um")) |p| {
+        lib_um = p;
+    } else {
+        const fail = b.addFail("Windows SDK tidak valid: Lib/<versi>/um/x64 tidak ditemukan.");
+        b.getInstallStep().dependOn(&fail.step);
+        return null;
+    }
+
     return .{
         .root = sdk_root.?,
         .version = version,
         .include_ucrt = std.fs.path.join(b.allocator, &.{ include_root, "ucrt" }) catch @panic("OOM"),
         .include_um = std.fs.path.join(b.allocator, &.{ include_root, "um" }) catch @panic("OOM"),
         .include_shared = std.fs.path.join(b.allocator, &.{ include_root, "shared" }) catch @panic("OOM"),
-        .lib_ucrt = std.fs.path.join(b.allocator, &.{ lib_root, "ucrt", "x64" }) catch @panic("OOM"),
-        .lib_um = std.fs.path.join(b.allocator, &.{ lib_root, "um", "x64" }) catch @panic("OOM"),
+        .lib_ucrt = lib_ucrt,
+        .lib_um = lib_um,
+        .include_crt = include_crt,
+        .lib_crt = lib_crt,
     };
 }
 
@@ -305,6 +371,7 @@ pub fn build(b: *Build) void {
                 include_list.append(b.graph.arena, lazyAbs(b, ws.include_ucrt)) catch @panic("OOM");
                 include_list.append(b.graph.arena, lazyAbs(b, ws.include_um)) catch @panic("OOM");
                 include_list.append(b.graph.arena, lazyAbs(b, ws.include_shared)) catch @panic("OOM");
+                if (ws.include_crt) |p| include_list.append(b.graph.arena, lazyAbs(b, p)) catch @panic("OOM");
             }
         },
         .linux_x64 => {},
@@ -465,33 +532,40 @@ pub fn build(b: *Build) void {
             const win_sdk = win_sdk_opt orelse return;
             prana_mod.addLibraryPath(lazyAbs(b, win_sdk.lib_ucrt));
             prana_mod.addLibraryPath(lazyAbs(b, win_sdk.lib_um));
+            if (win_sdk.lib_crt) |p| prana_mod.addLibraryPath(lazyAbs(b, p));
+            if (win_sdk.include_crt) |p| prana_mod.addIncludePath(lazyAbs(b, p));
 
-            prana_mod.linkSystemLibrary("SDL3", link_opts);
+            prana_mod.linkSystemLibrary("SDL3-static", link_opts);
             prana_mod.linkSystemLibrary("skia", link_opts);
             prana_mod.linkSystemLibrary("qjs", link_opts);
             prana_mod.linkSystemLibrary("freetype2", link_opts);
             // Dependensi SDL3 / Skia saat static linking di Windows.
+            // libcpmt dipakai karena Skia dibangun dengan /MT (static CRT C++).
             for ([_][]const u8{
-                "user32",   "gdi32",    "winmm",    "imm32",    "ole32",  "oleaut32", "shell32",
-                "version",  "uuid",     "advapi32", "setupapi", "bcrypt", "crypt32",  "ws2_32",
-                "iphlpapi", "winspool", "comdlg32", "psapi",
+                "user32",  "gdi32",   "winmm",  "imm32",    "ole32",    "oleaut32",
+                "shell32", "version", "uuid",   "opengl32", "advapi32", "setupapi",
+                "bcrypt",  "crypt32", "ws2_32", "iphlpapi", "winspool", "comdlg32",
+                "psapi",   "libcpmt",
             }) |lib| {
                 prana_mod.linkSystemLibrary(lib, link_opts);
             }
 
             const clang_cl = b.option([]const u8, "clang-cl", "Compiler C++ MSVC ABI (default: clang-cl)") orelse "clang-cl";
-            shim_step = b.addSystemCommand(&.{ clang_cl, "--target=x86_64-pc-windows-msvc", "/nologo", "/std:c++20", "/EHsc", "/MD", "/O2", "/c" });
+            // clang-cl ignores /arch:SSE2 on x64; -march=x86-64 is the explicit
+            // baseline (SSE2, no AVX/AVX2/AVX-512) for the MSVC-ABI shim.
+            shim_step = b.addSystemCommand(&.{ clang_cl, "--target=x86_64-pc-windows-msvc", "/nologo", "/std:c++20", "/EHsc", "/MT", "/O2", "-march=x86-64", "/c" });
             shim_step.addPrefixedDirectoryArg("/I", b.path("src"));
             addPrefixedSdkIncludes(shim_step, b, sdk, "/I", system_includes);
             shim_step.addPrefixedDirectoryArg("/I", lazyAbs(b, win_sdk.include_ucrt));
             shim_step.addPrefixedDirectoryArg("/I", lazyAbs(b, win_sdk.include_um));
             shim_step.addPrefixedDirectoryArg("/I", lazyAbs(b, win_sdk.include_shared));
+            if (win_sdk.include_crt) |p| shim_step.addPrefixedDirectoryArg("/I", lazyAbs(b, p));
             shim_step.addFileArg(b.path("src/c_shim/skia_shim.cpp"));
             shim_obj = shim_step.addOutputFileArg2("skia_shim.obj", .{ .prefix = "/Fo" });
             prana_mod.addObjectFile(shim_obj);
 
             artifact = b.addExecutable(.{
-                .name = "skena.exe",
+                .name = "skena",
                 .root_module = prana_mod,
             });
 
@@ -499,9 +573,9 @@ pub fn build(b: *Build) void {
                 b,
                 "windows-libc.txt",
                 win_sdk.include_ucrt,
-                win_sdk.include_um,
-                win_sdk.lib_ucrt,
-                win_sdk.lib_ucrt,
+                win_sdk.include_crt orelse win_sdk.include_um,
+                win_sdk.lib_crt orelse win_sdk.lib_ucrt,
+                win_sdk.lib_crt orelse win_sdk.lib_ucrt,
                 win_sdk.lib_um,
                 "",
             );

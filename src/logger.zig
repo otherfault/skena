@@ -117,7 +117,7 @@ const LineBuilder = struct {
     }
 };
 
-fn sdlPriority(level: Level) c_uint {
+fn sdlPriority(level: Level) sdl.SDL_LogPriority {
     return switch (level) {
         .debug => sdl.SDL_LOG_PRIORITY_DEBUG,
         .info => sdl.SDL_LOG_PRIORITY_INFO,

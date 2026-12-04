@@ -168,17 +168,51 @@ unzip -l app/build/outputs/apk/debug/app-debug.apk \
 ## Build Windows x64 (MSVC ABI)
 
 ```sh
-zig build -Dtarget=x86_64-windows-msvc -Dwindows-sdk=/path/to/Windows/Kits/10
+zig build -Dtarget=x86_64-windows-msvc \
+  -Dcorelibs=corelibs/windows \
+  -Dwindows-sdk=/path/to/Windows/Kits/10 \
+  -Dmsvc-crt=/path/to/MSVC/14.44.35207
 ```
 
 - `-Dwindows-sdk` harus pointed ke root yang berisi `Include/<versi>/`
   dan `Lib/<versi>/`. Versi terbaru dipilih otomatis, atau set lewat
   `-Dwindows-sdk-version=10.0.26100.0`. Bisa juga memakai env
   `WindowsSdkDir`.
+- `-Dmsvc-crt` (atau env `MSVC_CRT_DIR`) pointed ke root MSVC yang berisi
+  `include/` dan `lib/x64` (atau `lib/x86_64`), mis. hasil `xwin splat`.
+  Windows SDK saja tidak cukup karena header STL (`vcruntime.h`, `<vector>`,
+  dst.) dan `libcmt.lib`/`libcpmt.lib` berasal dari MSVC.
 - `clang-cl` harus tersedia di `PATH` (bisa diganti lewat
-  `-Dclang-cl=/path/to/clang-cl`). Shim tetap memakai ABI MSVC (`/MD`,
-  `/EHsc`) supaya cocok dengan `.lib` dari bundle Windows.
+  `-Dclang-cl=/path/to/clang-cl`). Shim memakai ABI MSVC dengan static CRT
+  (`/MT`, `-march=x86-64`, `/EHsc`) agar cocok dengan `.lib` bundle Windows.
+- Bundle Windows dibangun dengan `/arch:SSE2`, static CRT, dan
+  `/d2Qvec-sse2only` supaya aman di CPU x64 lama (AVX tanpa AVX2/BMI2).
+  MSVC 19.52 masih bisa mengubah perkalian 64-bit menjadi AVX-512
+  `vpmullq` meski `/arch:SSE2`; switch tersebut menahan auto-vectorizer di
+  SSE2. Kernel SIMD yang lebih baru tetap ada, tetapi hanya dipanggil lewat
+  runtime dispatch (Skia, SDL3, Box2D).
 - Hasil: `zig-out/bin/skena.exe`.
+
+### Toolchain lokal tanpa Visual Studio
+
+Di Linux, MSVC CRT + Windows SDK bisa disiapkan dengan
+[xwin](https://github.com/Jake-Shadle/xwin):
+
+```sh
+xwin --accept-license --cache-dir ~/.local/xwin-cache \
+  splat --output ~/.local/xwin
+
+zig build -Dtarget=x86_64-windows-msvc -Dcorelibs=corelibs/windows \
+  -Dwindows-sdk=$HOME/.local/xwin/sdk \
+  -Dmsvc-crt=$HOME/.local/xwin/crt
+```
+
+`xwin splat` menghasilkan `sdk/` (Windows SDK) dan `crt/` (MSVC CRT/STL).
+Untuk menjalankan hasil build di Linux, Wine cukup:
+
+```sh
+WINEPREFIX=~/.local/wineprefix wine zig-out/bin/skena.exe
+```
 
 ## Prebuilt SDK
 
@@ -217,7 +251,7 @@ Contoh build setelah SDK diunduh:
 ```sh
 zig build -Dtarget=aarch64-linux-android -Dcorelibs=corelibs/android
 zig build -Dtarget=x86_64-windows-msvc -Dcorelibs=corelibs/windows \
-  -Dwindows-sdk=/path/to/Windows/Kits/10
+  -Dwindows-sdk=/path/to/Windows/Kits/10 -Dmsvc-crt=/path/to/MSVC/14.44.35207
 zig build -Dcorelibs=corelibs/linux
 ```
 
